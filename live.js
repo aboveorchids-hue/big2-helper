@@ -447,7 +447,7 @@
       const pw = opts.passW == null ? null : opts.passW;
       const pol = { nest: opts.nest ? { depth: opts.nest, deals: 12, cand: 4 } : null, passW: pw, passMode: opts.passMode || 1, passes: pw == null ? null : passesOf(S), type: B.P_PIMC, nDet: opts.nDet || 200, adapt: opts.adapt || null, maxCand: opts.maxCand || 8, rollType: B.P_S, w: W, seed: posSeed(), ev, winBonus, noPass: !!(lz && lz.noPass && lz.L.length) };
       // the network (nn.js) on the threads, once it is loaded: its search instead of the hand-written players' simulation
-      if (opts.pool && opts.pool.nn) {
+      if (opts.pool && opts.pool.nn && !opts.noNN) {
         const C = Lsim.length > 400 ? B.candidates(g, 0, Lsim) : Lsim.slice();
         if (g.last.type !== B.T_PASS && !pol.noPass) C.push(B.PASS());
         const H = g.hand[0], keep = wantKeep ? (c) => c.type === B.T_PASS || B.keepPlays(H, [c], false).length > 0 : null;

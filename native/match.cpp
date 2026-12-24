@@ -48,7 +48,7 @@ struct Ctx { List L; std::unique_ptr<Search> S{new Search}; std::vector<PassRec>
 static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info) {
   Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3);
   S.g = g; S.me = 0; S.nh = 0;
-  S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.stop = (int)h.num("stop", 0); S.o.habit = h.num("habit", 0); S.o.hslip = h.num("hslip", 0.2); S.o.away = h.num("away", 0.05); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
+  S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.stop = (int)h.num("stop", 0); S.o.habit = h.num("habit", 0); S.o.hslip = h.num("hslip", 0.2); S.o.away = h.num("away", 0.05); S.o.ev = h.num("win", 0) > 0 ? 0 : 1; S.o.bonus = h.num("bonus", 0); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
   int count[4]; for (int q = 0; q < 4; q++) count[q] = cnt(g, q);
   searchPrep(S, g.hand[0], count, c.ev.data(), (int)c.ev.size(), g.swap, g.last, g.lastP, g.passed, g.first, g.played);
   if (getenv("CHECK")) {   // what the search makes of the plays seen, against the game as it was
@@ -64,16 +64,18 @@ static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& in
   netPlays(S.N, g, 0, C, n, out);
   // the most promising plays by the network
   std::vector<int> ord(n); for (int i = 0; i < n; i++) ord[i] = i;
-  std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return out[2 * a] > out[2 * b]; });
+  // (win=1: going out first counted as 20 points and nothing else; bonus=N: N points more for it)
+  std::vector<double> qv(n); for (int i = 0; i < n; i++) qv[i] = S.o.ev ? worth(out + 2 * i, 1, S.o.bonus) : 20 / (1 + std::exp(-(double)out[2 * i + 1]));
+  std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return qv[a] > qv[b]; });
   const int K = std::min(n, (int)h.num("cand", 8)); const double gap = h.num("gap", 1e9);
-  std::vector<Combo> P; std::vector<double> Q; for (int i = 0; i < K; i++) if (!i || out[2 * ord[i]] > out[2 * ord[0]] - gap) { P.push_back(C[ord[i]]); Q.push_back(out[2 * ord[i]]); }
+  std::vector<Combo> P; std::vector<double> Q; for (int i = 0; i < K; i++) if (!i || qv[ord[i]] > qv[ord[0]] - gap) { P.push_back(C[ord[i]]); Q.push_back(qv[ord[i]]); }
   const int m = (int)P.size(), mx = (int)h.num("deals", 200), mn = std::min(mx, (int)h.num("min", 100)), batch = (int)h.num("batch", 50); const double z = h.num("z", 2.5), prior = h.num("prior", 60);
   if (m == 1 || mx <= 0) return P[0];
   std::vector<std::vector<float>> V(m); std::vector<double> sum(m, 0); std::vector<char> alive(m, 1); int d = 0;
   while (d < mx) {
     for (int b = 0; b < batch && d < mx; b++, d++) {
       Game base; nextDeal(S, base);
-      for (int i = 0; i < m; i++) if (alive[i]) { Game x = base; applyMove(x, P[i]); const double s = playOutNet(S, x); sum[i] += s; V[i].push_back((float)s); }
+      for (int i = 0; i < m; i++) if (alive[i]) { Game x = base; applyMove(x, P[i]); const double s0 = playOutNet(S, x), s = S.o.ev ? s0 + (s0 > 0 ? S.o.bonus : 0) : s0 > 0 ? 20 : 0; sum[i] += s; V[i].push_back((float)s); }
     }
     if (d < mn) continue;
     // (values with the prior: the network's, moved by the same amount for every play to where the simulated ones are)
@@ -109,7 +111,7 @@ static Combo heroMove(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info
     if (obvious(g, 0, c.L, ob)) return ob; int n = c.L.n; for (int i = 0; i < n; i++) C[i] = c.L.a[i]; if (g.last.type != T_PASS) C[n++] = PASS(); if (n == 1) return C[0]; netPlays(S.N, g, 0, C, n, out);
     int b = 0; for (int i = 1; i < n; i++) if (out[2 * i] > out[2 * b]) b = i; return C[b];
   }
-  if (h.name == "nn") { Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); Rng r(1); const Combo m = netMove(S.N, g, 0, S.w, r, 0); return h.o.count("suits") ? bestSuits(S.N, g, 0, m) : m; }
+  if (h.name == "nn") { Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); Rng r(1); const Combo m = netMove(S.N, g, 0, S.w, r, 0, h.num("win", 0) > 0 ? 0 : 1, h.num("bonus", 0)); return h.o.count("suits") ? bestSuits(S.N, g, 0, m) : m; }
   if (h.name == "search") return searchPick(h, g, c, seed, info);
   // b37: the page's advice before the network (神幣優先, its settings; max: the most deals, 3000 there)
   genLegal(g, 0, c.L); List& L = c.L;

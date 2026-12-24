@@ -359,11 +359,16 @@ function makePool() {
     poolReady = p.loadNN(B2NN.files(`?v=${VERSION}`)).then((w) => log(`AI 載入完成（網路 ${w.join("-")}，${Math.round(performance.now() - t0)}ms）`)).catch((e) => { if (p === pool) log(`AI 載不進來，改用手寫玩家的模擬：${(e && e.message) || e}`); }).then(() => { if (p === pool) poolReady = null; });
   }
 }
-// what went wrong with the threads: first back to the hand-written players on them, then to the page itself; false when
-// there is nothing left to fall back to
-function poolFailed(what, e) {
+// what went wrong with the threads: this one turn (or swap, key) worked out by the hand-written players instead of the AI,
+// which is given up after the third time; then everything on the page itself. False when there is nothing left to fall
+// back to.
+let noNN = null, nnFails = 0;
+function poolFailed(what, e, key) {
   if (!pool) return false;
-  if (pool.nn) { log(`AI ${what}出錯，改用手寫玩家的模擬：${(e && e.message) || e}`); pool.dropNN(); return true; }
+  if (pool.nn && noNN !== key) {
+    log(`AI ${what}出錯（第 ${++nnFails} 次），這次改用手寫玩家的模擬：${(e && e.message) || e}`);
+    noNN = key; if (nnFails >= 3) { log("AI 停用，重新整理網頁會再試"); pool.dropNN(); } return true;
+  }
   log(`多執行緒${what}出錯，改用單執行緒：${(e && e.message) || e}`); try { pool.close(); } catch (x) {} pool = null; return true;
 }
 // The advice stays for the whole turn: a later reading of the same turn (a PASS sign or a count showing up) does not
@@ -388,12 +393,12 @@ function adviseSoon() {
     if (poolReady) { Promise.race([poolReady, new Promise((f) => setTimeout(f, LOAD_WAIT))]).then(() => { poolReady = null; if (live.recKey() === key) adviseSoon(); }); return; }
     const a0 = performance.now();
     const fail = (e) => {
-      if (poolFailed("模擬", e)) { shownTurn = null; adviseSoon(); return; }
+      if (poolFailed("模擬", e, tk)) { shownTurn = null; adviseSoon(); return; }
       log("計算出錯：" + ((e && e.message) || e)); setState("計算出錯", "bad");
     };
     let out;
     try {
-      out = live.advise({ W: B2_MODELS.W, ev: aim !== "win", winBonus: aim === "mix" ? SIM.play.bonus : 0, loose: aim === "loose", whole: aim === "pts" && SIM.play.close > 0, close: SIM.play.close, adapt: SIM.play, maxCand: SIM.play.cand, nest: SIM.play.nest, passW: PASS_W, passMode: 2, pool });
+      out = live.advise({ W: B2_MODELS.W, ev: aim !== "win", winBonus: aim === "mix" ? SIM.play.bonus : 0, loose: aim === "loose", whole: aim === "pts" && SIM.play.close > 0, close: SIM.play.close, adapt: SIM.play, maxCand: SIM.play.cand, nest: SIM.play.nest, passW: PASS_W, passMode: 2, pool, noNN: noNN === tk });
     } catch (e) { fail(e); return; }
     Promise.resolve(out).then((r) => {
       if (!r || live.recKey() !== key) return;
@@ -553,11 +558,11 @@ function swapAdviseSoon() {
     if (poolReady) { Promise.race([poolReady, new Promise((f) => setTimeout(f, LOAD_WAIT))]).then(() => { poolReady = null; swapAdviseSoon(); }); return; }
     const o = { W: B2_MODELS.W, budget: SIM.swap.budget, adapt: SIM.swap, aim: swapAim(aim) };
     const fail = (e) => {
-      if (poolFailed("換牌模擬", e)) { swapShown = null; swapAdviseSoon(); return; }
+      if (poolFailed("換牌模擬", e, key)) { swapShown = null; swapAdviseSoon(); return; }
       log("換牌建議出錯：" + ((e && e.message) || e));
     };
     let out;
-    try { out = pool ? (pool.nn ? pool.runSwapNN(w2.hand0, o) : pool.runSwap(w2.hand0, o)) : B2Swap.advise(w2.hand0, o); } catch (e) { fail(e); return; }
+    try { out = pool ? (pool.nn && noNN !== key ? pool.runSwapNN(w2.hand0, o) : pool.runSwap(w2.hand0, o)) : B2Swap.advise(w2.hand0, o); } catch (e) { fail(e); return; }
     Promise.resolve(out).then((r) => {
       const w3 = live.swapInfo();
       if (!r || !w3 || w3.phase !== "choose" || w3.hand0.join(",") !== key) return;
