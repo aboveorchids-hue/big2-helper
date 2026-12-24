@@ -2,7 +2,7 @@
 // test/match.js), each hand learned from when it is over as the page does (pool.js learn); prints what it takes them for.
 // Run: node test/habits.js [hands]
 "use strict";
-const B = require("../engine.js"), M = require("../models.js"), MT = require("./match.js"), HANDS = +(process.argv[2] || 6), KINDS = ["規則型", "權重型", "先出多張型", "新手型", "代打", "留大牌型", "搶牌權型"];
+const B = require("../engine.js"), M = require("../models.js"), MT = require("./match.js"), HANDS = +(process.argv[2] || 6), KINDS = ["規則型", "權重型", "先出多張型", "新手型", "代打", "留大牌型", "搶牌權型", "自成一格"];
 (async () => {
   const pool = await require("./nnpool.js").make(null, 2);
   const text = (m) => [1, 2, 3].map((q) => { const n = {}; for (const r of m[q]) { const k = r[0] ? KINDS[r[1]] : "AI 型"; n[k] = (n[k] || 0) + 1; } return `${q}: ${Object.entries(n).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, c]) => k + " " + Math.round(100 * c / m[q].length) + "%").join(" ")}`; }).join("  |  ");

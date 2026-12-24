@@ -21,7 +21,7 @@
     if (head[0] !== 0x314e3242 || !e.knows(head[1])) throw new Error("net.bin 和 big2.wasm 對不起來");
     const [, nin, w1, w2, w3] = head, n = e.netFloats(nin, w1, w2, w3), at = e.net(nin, w1, w2, w3);
     halves(new Uint16Array(net, 24, n), new Float32Array(e.memory.buffer, at, n));
-    E = e; A = { io: e.io(), vals: e.vals(), max: e.maxDeals(), size: [w1, w2, w3] };
+    E = e; A = { io: e.io(), vals: e.vals(), max: e.maxDeals(), size: [w1, w2, w3], mem: [0, 1, 2].map((i) => e.memSize(i)) };
     return A.size;
   }
   // both files (q: the ?v=... they are asked for with), for make here or on other threads
@@ -36,7 +36,7 @@
   const hi = (s) => { let x = 0; for (let r = 8; r < 13; r++) x |= s[r] << (4 * (r - 8)); return x; };
   const setOf = (ids) => { const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; for (const c of ids || []) s[c >> 2] |= 1 << (c & 3); return s; };
 
-  const SEARCH = { temp: 2, slip: 0.15, beta: 1, habit: 0.5, hslip: 0.2, chains: 8, burn: 60, thin: 8, stop: 0, ev: true, bonus: 0 };
+  const SEARCH = { temp: 2, slip: 0.15, beta: 1, habit: 0.5, hslip: 0.2, fit: 0.2, recall: 0.9, near: 0.08, chains: 8, burn: 60, thin: 8, gap: 25, stop: 0, ev: true, bonus: 0 };
   // the position the following calls are about: { my: your cards (ids), counts: cards each seat has (0 you, 1 next to play,
   // 2, 3), swap: a swap game, last: the play to beat { type, key, set } or null when you lead, lastP: whose, passed: seats out
   // of this round, first: the opening play, played: cards known to be gone (ids), events: [{ s: seat, c: cards (ids; none:
@@ -50,21 +50,25 @@
     x[11] = P.last ? P.lastP : -1; x[12] = (P.last ? P.passed : []).reduce((a, q) => a | 1 << q, 0); x[13] = P.first ? 1 : 0;
     x[14] = lo(gone); x[15] = hi(gone); x[16] = ev.length;
     ev.forEach((e, i) => { const s = setOf(e.c), a = 17 + 4 * i; x[a] = e.s; x[a + 1] = lo(s); x[a + 2] = hi(s); x[a + 3] = e.n; });
-    E.aim(o.ev ? 1 : 0, o.bonus);
+    E.aim(o.ev ? 1 : 0, o.bonus); E.tune(o.fit, o.recall, o.near, o.gap);
     return E.position(seed | 0, o.temp, o.slip, o.beta, o.habit, o.hslip, o.chains, o.burn, o.thin, o.stop);
   }
-  // what was learned of the others in the hands before: { 1: [idea, ...], 2: [...], 3: [...] }, each idea 25 numbers (0 the
-  // AI's equal or 1 a player of habits, which kind, its thresholds and weights); null: nothing. Kept until told otherwise.
-  const REC = 25;
+  // what was learned of the others in the hands before: { 1: [idea, ...], 2: [...], 3: [...], fit: { 1: [...], ... } }, each
+  // idea 26 numbers (0 the AI's equal or 1 a player of habits, which kind, its thresholds and weights), fit the weights
+  // learned from what each has played and how sure they are (native/search.h FitPost); null: nothing. Kept until told
+  // otherwise.
+  const memAt = (q) => { const [most, rec, fit] = A.mem, n = 1 + most * rec + fit, x = new Float64Array(E.memory.buffer, E.mem() + 8 * (q - 1) * n, n); return { x, most, rec, fit: 1 + most * rec, end: n }; };
   function remember(mem) {
-    const x = io(); let a = 0;
-    for (let q = 1; q <= 3; q++) { const L = (mem && mem[q]) || []; x[a++] = L.length; for (const r of L) { x.set(r, a); a += REC; } }
+    for (let q = 1; q <= 3; q++) {
+      const m = memAt(q), L = ((mem && mem[q]) || []).slice(0, m.most), f = mem && mem.fit && mem.fit[q];
+      m.x[0] = L.length; L.forEach((r, i) => m.x.set(r, 1 + i * m.rec)); m.x[m.fit] = 0; if (f) m.x.set(f, m.fit);
+    }
     E.remember();
   }
   // after a hand (position() given its whole record): what it says about each of the others, `most` ideas each
   function learn(most) {
-    E.learn(most); const y = io(), out = {}; let a = 0;
-    for (let q = 1; q <= 3; q++) { const n = y[a++]; out[q] = []; for (let i = 0; i < n; i++, a += REC) out[q].push([...y.slice(a, a + REC)]); }
+    E.learn(most); const out = { fit: {} };
+    for (let q = 1; q <= 3; q++) { const m = memAt(q); out[q] = Array.from({ length: m.x[0] }, (_, i) => [...m.x.slice(1 + i * m.rec, 1 + (i + 1) * m.rec)]); if (m.x[m.fit]) out.fit[q] = [...m.x.slice(m.fit, m.end)]; }
     return out;
   }
   // (for tests) what it made of the record: { nh, seats: [{ by: [lo, hi], singles, pairs, fives, pass: [single, pair, straight, full] }] }
@@ -91,7 +95,7 @@
     const o = Object.assign({}, SEARCH, opt || {}), x = io(), m = setOf(my);
     x[0] = lo(m); x[1] = hi(m); x[2] = gaves.length;
     gaves.forEach((g, i) => { const s = setOf(g); x[3 + 2 * i] = lo(s); x[4 + 2 * i] = hi(s); });
-    E.aim(o.ev ? 1 : 0, o.bonus);
+    E.aim(o.ev ? 1 : 0, o.bonus); E.tune(o.fit, o.recall, o.near, o.gap);
     return E.swapSet(seed | 0, o.habit);
   }
   const swaps = (count, alive) => go(E.swaps, count, alive);

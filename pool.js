@@ -161,7 +161,7 @@
       if (!nn || !P.events.length) return learning;
       const most = Math.max(6, Math.ceil(48 / workers.length)), t = table;
       learning = learning.then(() => Promise.all(workers.map((w, i) => ask(w, { kind: "nnLearn", P, seed: (seed + i * 104729) >>> 0, most, mem }))))
-        .then((all) => { if (t !== table) return null; const m = { 1: [], 2: [], 3: [] }; for (const x of all) for (const q of [1, 2, 3]) m[q].push(...x[q]); for (const q of [1, 2, 3]) m[q] = m[q].slice(0, 64); mem = m; return m; });
+        .then((all) => { if (t !== table) return null; const m = { fit: {} }; for (const q of [1, 2, 3]) { m[q] = all.flatMap((x) => x[q]).slice(0, 64); const f = all.map((x) => x.fit[q]).filter(Boolean); if (f.length) m.fit[q] = f[0].map((_, i) => f.reduce((a, x) => a + x[i], 0) / f.length); } mem = m; return m; });
       return learning;
     }
     // (files: what nn.js files gives; every thread gets its own copy)
