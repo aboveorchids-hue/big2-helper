@@ -36,7 +36,7 @@
   const hi = (s) => { let x = 0; for (let r = 8; r < 13; r++) x |= s[r] << (4 * (r - 8)); return x; };
   const setOf = (ids) => { const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; for (const c of ids || []) s[c >> 2] |= 1 << (c & 3); return s; };
 
-  const SEARCH = { temp: 2, slip: 0.15, beta: 1, habit: 0.5, hslip: 0.2, fit: 0.2, recall: 0.9, near: 0.08, chains: 8, burn: 60, thin: 8, gap: 25, stop: 0, ev: true, bonus: 0 };
+  const SEARCH = { temp: 2, slip: 0.15, beta: 1, habit: 0.5, hslip: 0.2, fit: 0.2, recall: 0.85, near: 0.08, chains: 8, burn: 60, thin: 8, gap: 25, stop: 0, ev: true, bonus: 0 };
   // the position the following calls are about: { my: your cards (ids), counts: cards each seat has (0 you, 1 next to play,
   // 2, 3), swap: a swap game, last: the play to beat { type, key, set } or null when you lead, lastP: whose, passed: seats out
   // of this round, first: the opening play, played: cards known to be gone (ids), events: [{ s: seat, c: cards (ids; none:
@@ -53,24 +53,36 @@
     E.aim(o.ev ? 1 : 0, o.bonus); E.tune(o.fit, o.recall, o.near, o.gap);
     return E.position(seed | 0, o.temp, o.slip, o.beta, o.habit, o.hslip, o.chains, o.burn, o.thin, o.stop);
   }
-  // what was learned of the others in the hands before: { 1: [idea, ...], 2: [...], 3: [...], fit: { 1: [...], ... } }, each
-  // idea 26 numbers (0 the AI's equal or 1 a player of habits, which kind, its thresholds and weights), fit the weights
-  // learned from what each has played and how sure they are (native/search.h FitPost); null: nothing. Kept until told
-  // otherwise.
-  const memAt = (q) => { const [most, rec, fit] = A.mem, n = 1 + most * rec + fit, x = new Float64Array(E.memory.buffer, E.mem() + 8 * (q - 1) * n, n); return { x, most, rec, fit: 1 + most * rec, end: n }; };
-  function remember(mem) {
+  // what is known of the others: { 1: [idea, ...], 2: [...], 3: [...], fit: { 1: [...], ... }, people: [...] }, each idea 26
+  // numbers (0 the AI's equal or 1 a player of habits, which kind, its thresholds and weights), fit what the plays of each
+  // say about its weights, people the same of everyone met before (native/wasm.cpp, search.h Memory and People). Kept
+  // until told otherwise; null: nothing.
+  const seatAt = (q) => { const [most, rec, fit] = A.mem, n = 1 + most * rec + fit, x = new Float64Array(E.memory.buffer, E.mem() + 8 * (q - 1) * n, n); return { x, most, rec, fit: 1 + most * rec }; };
+  const peopleAt = () => { const [most, rec, fit] = A.mem, n = 1 + most * rec + fit, x = new Float64Array(E.memory.buffer, E.mem() + 8 * 3 * n, 4 + fit + 3); return { x, fresh: 4 + fit }; };
+  function put(m) {
     for (let q = 1; q <= 3; q++) {
-      const m = memAt(q), L = ((mem && mem[q]) || []).slice(0, m.most), f = mem && mem.fit && mem.fit[q];
-      m.x[0] = L.length; L.forEach((r, i) => m.x.set(r, 1 + i * m.rec)); m.x[m.fit] = 0; if (f) m.x.set(f, m.fit);
+      const s = seatAt(q), L = ((m && m[q]) || []).slice(0, s.most), f = m && m.fit && m.fit[q];
+      s.x[0] = L.length; L.forEach((r, i) => s.x.set(r, 1 + i * s.rec)); s.x[s.fit] = 0; if (f) s.x.set(f, s.fit);
     }
-    E.remember();
   }
-  // after a hand (position() given its whole record): what it says about each of the others, `most` ideas each
-  function learn(most) {
-    E.learn(most); const out = { fit: {} };
-    for (let q = 1; q <= 3; q++) { const m = memAt(q); out[q] = Array.from({ length: m.x[0] }, (_, i) => [...m.x.slice(1 + i * m.rec, 1 + (i + 1) * m.rec)]); if (m.x[m.fit]) out.fit[q] = [...m.x.slice(m.fit, m.end)]; }
+  function take() {
+    const out = { fit: {} };
+    for (let q = 1; q <= 3; q++) { const s = seatAt(q); out[q] = Array.from({ length: s.x[0] }, (_, i) => [...s.x.slice(1 + i * s.rec, 1 + (i + 1) * s.rec)]); if (s.x[s.fit]) out.fit[q] = [...s.x.slice(s.fit)]; }
     return out;
   }
+  function remember(mem) { put(mem); const p = peopleAt(); p.x.fill(0); if (mem && mem.people) p.x.set(mem.people); E.remember(); }
+  const known = () => { const p = peopleAt(), m = take(); if (p.x[0]) m.people = [...p.x.slice(0, p.fresh)]; return m; };
+  // after a hand (position() given its whole record): what it says about each of the others, `most` ideas each, and how new
+  // each looks ({ 1, 2, 3, fit, fresh }); several threads' put together: add
+  function learn(most) { E.learn(most); const p = peopleAt(); return Object.assign(take(), { fresh: [...p.x.slice(p.fresh)] }); }
+  function add(all) {
+    const out = { fit: {}, fresh: [0, 1, 2].map((i) => all.reduce((a, x) => a + x.fresh[i], 0) / all.length) };
+    for (let q = 1; q <= 3; q++) { out[q] = all.flatMap((x) => x[q]).slice(0, A.mem[0]); const f = all.map((x) => x.fit[q]).filter(Boolean); if (f.length) out.fit[q] = f[0].map((_, i) => f.reduce((a, x) => a + x[i], 0) / f.length); }
+    return out;
+  }
+  // ... taken into what is known (as remember was given it): what is known now. leave: the others have left the table
+  function merge(got) { put(got); const p = peopleAt(); p.x.set(got.fresh, p.fresh); E.merge(); return known(); }
+  function leave() { E.leave(); return known(); }
   // (for tests) what it made of the record: { nh, seats: [{ by: [lo, hi], singles, pairs, fives, pass: [single, pair, straight, full] }] }
   function seen() { E.seen(); const y = io(); return { nh: y[0], seats: [0, 1, 2, 3].map((q) => { const a = 1 + 9 * q; return { by: [y[a], y[a + 1]], singles: y[a + 2], pairs: y[a + 3], fives: y[a + 4], pass: [...y.slice(a + 5, a + 9)] }; }) }; }
   // the plays to compare (as engine.js makes them); returns what the network thinks of each at once: { pts, win }
@@ -100,7 +112,7 @@
   }
   const swaps = (count, alive) => go(E.swaps, count, alive);
 
-  const api = { files, make, position, plays, run, swapSet, swaps, remember, learn, seen, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
+  const api = { files, make, position, plays, run, swapSet, swaps, remember, learn, add, merge, leave, seen, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.B2NN = api;
 })(typeof self !== "undefined" ? self : this);

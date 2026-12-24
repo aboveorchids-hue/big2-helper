@@ -316,11 +316,24 @@ function renderTops() {
 }
 let adviseTimer = null;
 const LOAD_WAIT = 5000;
-// ---------- what the AI has learned of the three others in the hands before (nn.js remember) ----------
-// Kept for the table: from hand to hand, through a reload within MEM_KEEP; forgotten with 換桌.
-const MEMSTORE = "big2-table", MEM_KEEP = 60 * 60 * 1000, KINDS = ["規則型", "權重型", "先出多張型", "新手型", "代打", "留大牌型", "搶牌權型", "自成一格"];
-let tableMem = null;
-try { const d = JSON.parse(localStorage.getItem(MEMSTORE) || "null"); if (d && Date.now() - d.t < MEM_KEEP) tableMem = d.mem; } catch (e) {}
+// ---------- what the AI knows of the others from the hands before (nn.js remember) ----------
+// The three at the table: from hand to hand, through a reload within MEM_KEEP, until 換桌. Everyone met before them, put
+// together (people): kept, so that it comes to expect what people here do.
+const TABLESTORE = "big2-table", PEOPLESTORE = "big2-people", MEM_KEEP = 60 * 60 * 1000, KINDS = ["規則型", "權重型", "先出多張型", "新手型", "代打", "留大牌型", "搶牌權型", "自成一格"];
+let known = null, tableOld = false;   // (tableOld: the table remembered is one of long ago)
+try {
+  const d = JSON.parse(localStorage.getItem(TABLESTORE) || "null"), p = JSON.parse(localStorage.getItem(PEOPLESTORE) || "null");
+  if (d || p) known = Object.assign({ 1: [], 2: [], 3: [], fit: {} }, d && d.mem, p ? { people: p.x } : {});
+  tableOld = !!d && Date.now() - d.t >= MEM_KEEP;
+} catch (e) { known = null; }
+function keepKnown(m) {
+  known = m;
+  const text = (x) => JSON.stringify(x, (k, v) => (typeof v === "number" && k !== "t" ? +v.toPrecision(6) : v));
+  try {
+    if (m && [1, 2, 3].some((q) => m[q].length)) localStorage.setItem(TABLESTORE, text({ t: Date.now(), mem: { 1: m[1], 2: m[2], 3: m[3], fit: m.fit } })); else localStorage.removeItem(TABLESTORE);
+    if (m && m.people) localStorage.setItem(PEOPLESTORE, text({ v: 1, x: m.people }));
+  } catch (e) {}
+}
 function memText(m) {
   return [1, 2, 3].map((q) => {
     const n = {}; for (const r of m[q]) { const k = r[0] ? KINDS[r[1]] : "AI 型"; n[k] = (n[k] || 0) + 1; }
@@ -334,15 +347,16 @@ function handEnded(S) {
   const p = pool;
   p.learn(P, S.shots * 7919 + S.deal).then((m) => {
     if (!m || p !== pool) return;
-    tableMem = m; try { localStorage.setItem(MEMSTORE, JSON.stringify({ t: Date.now(), mem: m })); } catch (e) {}
-    log(`打完一局，對手的打法比較像：${memText(m)}`);
+    keepKnown(m); log(`打完一局，對手的打法比較像：${memText(m)}`);
   }).catch((e) => log("記對手習慣出錯：" + ((e && e.message) || e)));
 }
-$("tableBtn").addEventListener("click", () => {
-  tableMem = null; if (pool) pool.remember(null);
-  try { localStorage.removeItem(MEMSTORE); } catch (e) {}
-  log("換桌（按鈕）：忘掉之前對手的打法"); setState("換桌了，對手的打法重新認");
-});
+// the three are others now: they start as anyone here; those who were there go with the people met
+function newTable(why) {
+  const p = pool, gone = known && known.people ? { 1: [], 2: [], 3: [], fit: {}, people: known.people } : null;
+  if (!p || !p.nn) { keepKnown(gone); if (p) p.remember(gone); log(why); return; }
+  p.leave().then((m) => { if (p !== pool) return; keepKnown(m); log(`${why}${m && m.people ? `，到現在認識過 ${Math.round(m.people[0])} 位` : ""}`); }).catch((e) => log("換桌出錯：" + ((e && e.message) || e)));
+}
+$("tableBtn").addEventListener("click", () => { newTable("換桌（按鈕）：對手的打法重新認"); setState("換桌了，對手的打法重新認"); });
 // the play advice's simulation on several threads (pool.js), one fewer than the cores; null: on the page itself (a page
 // opened as a file cannot start threads)
 // (SIM.play.threads: how many, 0 = one fewer than the cores the device reports)
@@ -355,8 +369,8 @@ function makePool() {
   poolReady = null;
   if (pool) {
     const p = pool, t0 = performance.now();
-    p.remember(tableMem);
-    poolReady = p.loadNN(B2NN.files(`?v=${VERSION}`)).then((w) => log(`AI 載入完成（網路 ${w.join("-")}，${Math.round(performance.now() - t0)}ms）`)).catch((e) => { if (p === pool) log(`AI 載不進來，改用手寫玩家的模擬：${(e && e.message) || e}`); }).then(() => { if (p === pool) poolReady = null; });
+    p.remember(known);
+    poolReady = p.loadNN(B2NN.files(`?v=${VERSION}`)).then((w) => { log(`AI 載入完成（網路 ${w.join("-")}，${Math.round(performance.now() - t0)}ms）`); if (tableOld && p === pool) { tableOld = false; newTable("上次的桌子是一小時以前的：對手的打法重新認"); } }).catch((e) => { if (p === pool) log(`AI 載不進來，改用手寫玩家的模擬：${(e && e.message) || e}`); }).then(() => { if (p === pool) poolReady = null; });
   }
 }
 // what went wrong with the threads: this one turn (or swap, key) worked out by the hand-written players instead of the AI,

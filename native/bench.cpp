@@ -47,12 +47,12 @@ static void makePart(int id, int T, int want, const Hero& me, const Hero& on, in
     const int kind = r.below(3); tb.temp = kind == 2 ? 3 + 4 * r.uni() : 0.5 + 1.5 * r.uni();
     for (int q = 1; q < 4; q++) { const int z = r.below(3); tb.net[q] = kind == 0 || (kind == 2 && !z); tb.o[q] = makeOpp(kind == 2 ? (z == 1 ? O_SAVER : O_BULLY) : O_STYLE, q, r.next()); }
     if (hist0) {
-      mems.emplace_back(new Memory); Memory& mem = *mems.back(); for (int q = 0; q < 4; q++) { mem.n[q] = 0; mem.fit[q].on = false; }
+      mems.emplace_back(new Memory); Memory& mem = *mems.back(); memoryClear(mem);
       for (int d = 0; d < hist0; d++) {
         u64 h[4]; dealHands(r.next(), h); int cur = 0; for (int q = 0; q < 4; q++) if (h[q] & 1) cur = q; Game g; newGame(g, h, cur, 0); std::vector<Ev> ev;
         for (int k = 0; k < 400 && g.winner < 0; k++) { const int p = g.cur; const Combo m = p ? moveOf(g, p, tb, *c, r) : netMove(M, g, 0, S.w, r, 0.7); ev.push_back({p, m.set, pc64(m.set)}); applyMove(g, m); }
         int count[4]; for (int q = 0; q < 4; q++) count[q] = cnt(g, q);
-        S.N = M; S.me = 0; searchPrep(S, g.hand[0], count, ev.data(), (int)ev.size(), 0, PASS(), -1, 0, false, g.played); S.o = SearchOpt(); S.o.habit = 0.5; S.o.fit = how.num("fit", 0); S.o.recall = how.num("recall", 0.9); S.o.burn = (int)how.num("lburn", 400); S.o.gap = (int)how.num("lgap", 100); searchInit(S, r.next()); S.mem = &mem; searchLearn(S, mem, 48);
+        S.N = M; S.me = 0; searchPrep(S, g.hand[0], count, ev.data(), (int)ev.size(), 0, PASS(), -1, 0, false, g.played); S.o = SearchOpt(); S.o.habit = 0.5; S.o.fit = how.num("fit", 0); S.o.recall = how.num("recall", 0.9); S.o.burn = (int)how.num("lburn", 400); S.o.gap = (int)how.num("lgap", 100); searchInit(S, r.next()); S.mem = &mem; static thread_local Learned got; searchLearn(S, got, 48); memoryAdd(mem, nullptr, got, S.o.turn);
       }
     }
     for (int hand = 0; hand < (hist0 ? 4 : 1) && (int)out.size() < want / T; hand++) {

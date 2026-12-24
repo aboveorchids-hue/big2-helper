@@ -153,17 +153,17 @@
       }
       return { best: best(), alive, wins, n: vals.map((v) => v.length), pts: pts.map((x, i) => x / Math.max(1, vals[i].length)) };
     }
-    let nn = false, posNo = 0, mem = null, table = 0;   // (table: goes up when the others are new ones; mem: what is known of the others' habits from the hands before, see nn.js)
-    // a hand that is over: what it says about the others, worked out while nothing else is asked for
-    // (gives what is known now, or null when the others were changed meanwhile)
-    let learning = Promise.resolve();
+    // mem: what is known of the others from the hands before, and of the people met before them (nn.js remember)
+    let nn = false, posNo = 0, mem = null, learning = Promise.resolve(null);
+    const then = (f) => (learning = learning.catch(() => null).then(f).then((m) => (mem = m)));   // (one after the other)
+    // a hand that is over: what it says about the others, worked out while nothing else is asked for; gives what is known now
     function learn(P, seed) {
       if (!nn || !P.events.length) return learning;
-      const most = Math.max(6, Math.ceil(48 / workers.length)), t = table;
-      learning = learning.then(() => Promise.all(workers.map((w, i) => ask(w, { kind: "nnLearn", P, seed: (seed + i * 104729) >>> 0, most, mem }))))
-        .then((all) => { if (t !== table) return null; const m = { fit: {} }; for (const q of [1, 2, 3]) { m[q] = all.flatMap((x) => x[q]).slice(0, 64); const f = all.map((x) => x.fit[q]).filter(Boolean); if (f.length) m.fit[q] = f[0].map((_, i) => f.reduce((a, x) => a + x[i], 0) / f.length); } mem = m; return m; });
-      return learning;
+      const most = Math.max(6, Math.ceil(48 / workers.length));
+      return then(async () => ask(workers[0], { kind: "nnMerge", mem, got: await Promise.all(workers.map((w, i) => ask(w, { kind: "nnLearn", P, seed: (seed + i * 104729) >>> 0, most, mem }))) }));
     }
+    // the others have left the table: they go with the people met before
+    const leave = () => (nn && mem ? then(() => ask(workers[0], { kind: "nnLeave", mem })) : learning);
     // (files: what nn.js files gives; every thread gets its own copy)
     const loadNN = (files) => files.then(([wasm, net]) => Promise.all(workers.map((w) => ask(w, { kind: "nnLoad", wasm, net })))).then((r) => { nn = r[0]; return nn; });
     const dropNN = () => { nn = false; };   // (something went wrong with it: the hand-written players from now on)
@@ -213,10 +213,10 @@
       res.sort((a, b) => b.n - a.n || v(b) - v(a) || a.gave.length - b.gave.length);
       return { best: res[0], list: res, none: res.find((x) => !x.gave.length), ms: Date.now() - t0, threads: workers.length, nn: true };
     }
-    const remember = (m) => { mem = m; table++; };   // (null: nothing known, other players)
+    const remember = (m) => { mem = m; learning = Promise.resolve(m); };   // (null: nothing known)
     const cancel = () => { gen++; };
     const close = () => { for (const w of workers) w.terminate(); };
-    return { run, runSwap, loadNN, dropNN, runNN, runSwapNN, learn, remember, cancel, close, size: workers.length, get nn() { return nn; } };
+    return { run, runSwap, loadNN, dropNN, runNN, runSwapNN, learn, leave, remember, cancel, close, size: workers.length, get nn() { return nn; } };
   }
 
   // how many threads: one fewer than the cores the browser reports (the page needs one), 1 to 8

@@ -1,8 +1,8 @@
 // Whole games with you (seat 0) played by one kind of advice against three opponents of a kind, every kind of advice on
 // the same deals (each deal four times, you getting each hand once), as test/match.js but native:
 //   match <deals> <opponents> <you> [<you> ...]        env: SEED, JOBS, SWAP=1, TIME=<seconds>, SESSION=<deals>
-//   (SESSION: so many deals in a row, 4 games each, against the same three players of random habits (style); an advice with
-//   ,memory=1 remembers what it learned of them)
+//   (SESSION: so many deals in a row, 4 games each, against the same three players; an advice with ,memory=1 remembers what
+//   it learned of them)
 //   (TIME: no new deals after that long; the results are then over the deals played by all)
 //   opponents: smart s mix noisy greedy pimc rule auto style, or nn:<net file> (three seats of a network)
 //   you: smart | s | b37[:max=600] | nn:net=<file> | search:net=<file>[,deals=200,cand=8,beta=1,temp=2,slip=.15,prior=60,...]
@@ -41,7 +41,7 @@ static Hero parse(const std::string& s) {
   return h;
 }
 struct Info { long deals = 0, dec = 0; double ms = 0; };
-struct Ctx { List L; std::unique_ptr<Search> S{new Search}; std::vector<PassRec> passes; std::vector<Seen> hist; std::vector<Ev> ev; const i8* fixWho = nullptr; const Habit* fixHab = nullptr; Memory* mem = nullptr; };
+struct Ctx { List L; std::unique_ptr<Search> S{new Search}; std::vector<PassRec> passes; std::vector<Seen> hist; std::vector<Ev> ev; const i8* fixWho = nullptr; const Habit* fixHab = nullptr; Memory* mem = nullptr; People* people = nullptr; };
 
 // the search's advice: racing as pool.js does (deals in batches, a play dropped once clearly behind), the network's own
 // values counted as `prior` deals
@@ -56,7 +56,7 @@ static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& in
     static std::atomic<long> okn{0}, bad{0}; bool good = S.nh == (int)c.hist.size() && same1(S.g, g); for (int k = 0; good && k < S.nh; k++) good = same1(S.h[k].g, c.hist[k].g) && same(S.h[k].m, c.hist[k].m);
     (good ? okn : bad)++; if ((okn + bad) % 1000 == 0) fprintf(stderr, "history: %ld the same, %ld not\n", (long)okn, (long)bad);
   }
-  searchInit(S, seed); if (h.num("told", 0) > 0) { S.fixWho = c.fixWho; S.fixHab = c.fixHab; } S.o.recall = h.num("recall", 0.7); S.mem = c.mem;
+  searchInit(S, seed); if (h.num("told", 0) > 0) { S.fixWho = c.fixWho; S.fixHab = c.fixHab; } S.o.recall = h.num("recall", 0.85); S.mem = c.mem; S.people = c.people;
   Combo C[MAXC]; float out[2 * MAXC]; int n = fastCands(g, 0, C); Combo ob;
   if (obviousC(g, 0, C, n, ob)) return ob;
   if (g.last.type != T_PASS) C[n++] = PASS();
@@ -125,12 +125,13 @@ static Combo heroMove(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info
 }
 static void swapHands(u64* h, u32 seed, u64 mine, bool useMine) { Rng r(seed); u64 gave[4]; for (int q = 0; q < 4; q++) gave[q] = q == 0 && useMine ? mine : autoSwap(h[q]); swapCards(h, gave, r); }
 struct Res { double pts; int win; };
-static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppNet, Ctx& c, Info& info, bool swap, const Style* same3 = nullptr) {
+static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppNet, Ctx& c, Info& info, bool swap, const Opp* same3 = nullptr) {
   u64 h0[4], hd[4]; dealHands(seed, h0); for (int q = 0; q < 4; q++) hd[q] = h0[(q + rot) & 3];
   if (swap) swapHands(hd, seed ^ 0x5bd1e995u ^ rot, 0, false);
   int cur = 0; for (int q = 0; q < 4; q++) if (hd[q] & 1) cur = q;
   Game g; newGame(g, hd, cur, swap); Opp o[4]; for (int q = 1; q < 4; q++) o[q] = makeOpp(oppNet ? O_S : kind, q, (u64)seed * 4 + rot);
-  i8 fw[4] = {0, 1, 1, 1}; Habit fh[4]; if (kind == O_STYLE) { for (int q = 1; q < 4; q++) { if (same3) o[q].st = same3[q]; fh[q] = o[q].st.h; } c.fixWho = fw; c.fixHab = fh; }
+  if (same3) for (int q = 1; q < 4; q++) { const Rng r = o[q].r; o[q] = same3[q]; o[q].r = r; }
+  i8 fw[4] = {0, 1, 1, 1}; Habit fh[4]; if (kind == O_STYLE) { for (int q = 1; q < 4; q++) fh[q] = o[q].st.h; c.fixWho = fw; c.fixHab = fh; }
   c.passes.clear(); c.hist.clear(); c.ev.clear(); Net ON; if (oppNet) netBind(ON, oppNet->net.m.get(), oppNet->net.nin, oppNet->net.w1, oppNet->net.w2, oppNet->net.w3); Rng nr(seed * 31 + rot);
   for (int k = 1; g.winner < 0 && k <= 400; k++) {
     const int p = g.cur; Combo m;
@@ -146,7 +147,7 @@ static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppN
   if (c.mem) {   // (the hand is over: what it says about the three)
     Search& S = *c.S; int count[4]; for (int q = 0; q < 4; q++) count[q] = std::max(1, cnt(g, q)); const u64 mine = g.hand[0] ? g.hand[0] : 0;
     netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); S.me = 0; searchPrep(S, mine, count, c.ev.data(), (int)c.ev.size(), g.swap, PASS(), -1, 0, false, g.played);
-    searchInit(S, seed + rot); S.mem = c.mem; S.o.recall = h.num("recall", 0.7); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 80); S.o.gap = (int)h.num("lgap", 25); searchLearn(S, *c.mem, 48);
+    searchInit(S, seed + rot); S.mem = c.mem; S.people = c.people; S.o.recall = h.num("recall", 0.85); S.o.habit = h.num("habit", 0); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 400); S.o.gap = (int)h.num("lgap", 100); static thread_local Learned got; searchLearn(S, got, 48); memoryAdd(*c.mem, c.people, got, S.o.turn);
   }
   return {pointsFor(g, 0), g.winner == 0};
 }
@@ -161,7 +162,7 @@ int main(int argc, char** argv) {
   std::vector<std::thread> th;
   std::vector<char> done(H.size(), 0), full(deals, 0);
   for (size_t i = 0; i < H.size(); i++) if (H[i].name == "file") {
-    const std::string path = H[i].spec.substr(5); FILE* f = fopen(path.c_str(), "rb"); double x[2]; int k = 0; char key[96] = {0}; std::string want = opp.substr(0, 60) + "|" + std::to_string(seed0) + "|" + (swap ? "swap" : "");
+    const std::string path = H[i].spec.substr(5); FILE* f = fopen(path.c_str(), "rb"); double x[2]; int k = 0; char key[96] = {0}; std::string want = opp.substr(0, 60) + "|" + std::to_string(seed0) + "|" + (swap ? "swap" : "") + (getenv("SESSION") ? "|session " + std::string(getenv("SESSION")) : "");
     if (!f || fread(key, 1, 96, f) != 96 || want.substr(0, 95) != key) { fprintf(stderr, "%s: not there, or other games (%s)\n", path.c_str(), key); return 1; }
     while (k < deals * 4 && fread(x, 8, 2, f) == 2) R[i][k++] = {x[0], (int)x[1]}; fclose(f);
     if (k < deals * 4) { fprintf(stderr, "%s: only %d games\n", path.c_str(), k); return 1; } done[i] = 1;
@@ -173,10 +174,10 @@ int main(int argc, char** argv) {
       std::unique_ptr<Memory> mem(new Memory);
       for (int b; (b = next++) < deals / ses; ) {
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > limit) break;
-        Style three[4]; Rng sr(seed0 * 77 + b * 7919u); for (int q = 1; q < 4; q++) three[q] = randomStyle(sr);
+        Opp three[4]; for (int q = 1; q < 4; q++) three[q] = makeOpp(useNet ? O_S : kind, q, (u64)seed0 * 77 + b * 7919u);
         for (size_t i = 0; i < H.size(); i++) if (!done[i]) {
-          for (int q = 0; q < 4; q++) { mem->n[q] = 0; mem->fit[q].on = false; } c->mem = H[i].num("memory", 0) > 0 ? mem.get() : nullptr;
-          for (int d = b * ses; d < (b + 1) * ses; d++) for (int rot = 0; rot < 4; rot++) { const auto a = std::chrono::steady_clock::now(); R[i][d * 4 + rot] = playGame((u32)(seed0 + (u64)d * 2654435761ull), rot, H[i], O_STYLE, nullptr, *c, in[i], swap, three); in[i].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); }
+          memoryClear(*mem); c->mem = H[i].num("memory", 0) > 0 ? mem.get() : nullptr;
+          for (int d = b * ses; d < (b + 1) * ses; d++) for (int rot = 0; rot < 4; rot++) { const auto a = std::chrono::steady_clock::now(); R[i][d * 4 + rot] = playGame((u32)(seed0 + (u64)d * 2654435761ull), rot, H[i], kind, useNet ? &on : nullptr, *c, in[i], swap, three); in[i].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); }
         }
         for (int d = b * ses; d < (b + 1) * ses; d++) full[d] = 1;
       }
@@ -187,7 +188,7 @@ int main(int argc, char** argv) {
   for (auto& t : th) t.join();
   { int k = 0; for (int d = 0; d < deals; d++) if (full[d]) { if (k != d) for (auto& r : R) for (int q = 0; q < 4; q++) r[k * 4 + q] = r[d * 4 + q]; k++; } if (k < deals) { deals = k; for (auto& r : R) r.resize(k * 4); } if (!k) { printf("no deal finished in time\n"); return 0; } }
   for (size_t i = 0; i < H.size(); i++) if (H[i].o.count("save")) {
-    FILE* f = fopen(H[i].o["save"].c_str(), "wb"); char key[96] = {0}; std::string want = opp.substr(0, 60) + "|" + std::to_string(seed0) + "|" + (swap ? "swap" : ""); strncpy(key, want.c_str(), 95); fwrite(key, 1, 96, f);
+    FILE* f = fopen(H[i].o["save"].c_str(), "wb"); char key[96] = {0}; std::string want = opp.substr(0, 60) + "|" + std::to_string(seed0) + "|" + (swap ? "swap" : "") + (getenv("SESSION") ? "|session " + std::string(getenv("SESSION")) : ""); strncpy(key, want.c_str(), 95); fwrite(key, 1, 96, f);
     for (auto& r : R[i]) { double x[2] = {r.pts, (double)r.win}; fwrite(x, 8, 2, f); } fclose(f);
   }
   printf("%d deals x 4 seats = %d games, opponents %s%s, %.0f s\n", deals, deals * 4, opp.c_str(), swap ? ", swap games" : "", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

@@ -40,36 +40,53 @@ EXPORT(maxDeals) int maxDeals() { return MAXDEALS; }
 static inline u64 setAt(int i) { return (u64)(u32)g_io[i] | (u64)(u32)g_io[i + 1] << 32; }
 static inline void putSet(int i, u64 s) { g_io[i] = (int)(u32)s; g_io[i + 1] = (int)(u32)(s >> 32); }
 
-// what was learned of the others in the hands before (search.h Memory), through mem(): for each of the seats 1 to 3 how many
-// ideas, then MAXMEM of them of MEMREC numbers each: 0 the network's equal or 1 a player of habits, its kind, three thresholds,
-// the weights, q; then for each of the seats FITREC numbers: whether there is any, its weights t, the lower half of P
+// what is known of the others (search.h Memory, People), through mem(): for each of the seats 1 to 3 how many ideas, then
+// MAXMEM of them of MEMREC numbers each (0 the network's equal or 1 a player of habits, its kind, three thresholds, the
+// weights, q), then FITREC numbers of what its plays say about its weights (hands, b, the lower half of J); then of the
+// people met: how many, how many of each of three sorts, FITREC numbers; then, of a hand learned from, how new each seat's
+// player looks
 #define MEMREC (6 + NF)
 #define FITREC (1 + ND + ND * (ND + 1) / 2)
-static Memory g_mem; static bool g_memOn = false;
-static double g_memio[3 * (1 + MAXMEM * MEMREC + FITREC)];
+#define SEATREC (1 + MAXMEM * MEMREC + FITREC)
+#define PEOPLE (3 * SEATREC)
+#define FRESH (PEOPLE + 4 + FITREC)
+static Memory g_mem; static People g_people; static Learned g_got; static bool g_memOn = false, g_peopleOn = false;
+static double g_memio[FRESH + 3];
 EXPORT(mem) double* mem() { return g_memio; }
 EXPORT(memSize) int memSize(int what) { return what == 0 ? MAXMEM : what == 1 ? MEMREC : FITREC; }
-EXPORT(remember) void remember() {
-  g_memOn = false;
+static void fitIn(FitSeen& f, const double* x) { f.n = x[0]; if (f.n > 0) for (int a = 0, k = 1 + ND; a < ND; a++) { f.b[a] = x[1 + a]; for (int b = 0; b <= a; b++, k++) f.J[a][b] = f.J[b][a] = x[k]; } }
+static void fitOut(const FitSeen& f, double* x) { x[0] = f.n; if (f.n > 0) for (int a = 0, k = 1 + ND; a < ND; a++) { x[1 + a] = f.b[a]; for (int b = 0; b <= a; b++, k++) x[k] = f.J[a][b]; } }
+static void seatsIn(Memory& m) {
   for (int q = 1; q < 4; q++) {
-    const double* x = g_memio + (q - 1) * (1 + MAXMEM * MEMREC + FITREC); int n = (int)x[0]; if (n < 0) n = 0; if (n > MAXMEM) n = MAXMEM; g_mem.n[q] = n; if (n) g_memOn = true; x++;
-    for (int i = 0; i < n; i++) { const double* y = x + i * MEMREC; Habit& h = g_mem.hab[q][i]; g_mem.who[q][i] = (i8)y[0]; h.kind = (u8)y[1]; h.sp.hold2 = (i8)y[2]; h.sp.holdTop = (i8)y[3]; h.sp.dangerN = (i8)y[4]; for (int k = 0; k < NF; k++) h.w[k] = y[5 + k]; h.q = y[5 + NF]; }
-    x += MAXMEM * MEMREC; FitPost& f = g_mem.fit[q]; f.on = x[0] > 0; if (f.on) { g_memOn = true; for (int a = 0, k = 1 + ND; a < ND; a++) { f.t[a] = x[1 + a]; for (int b = 0; b <= a; b++, k++) f.P[a][b] = f.P[b][a] = x[k]; } }
+    const double* x = g_memio + (q - 1) * SEATREC; int n = (int)x[0]; if (n < 0) n = 0; if (n > MAXMEM) n = MAXMEM; m.n[q] = n; x++;
+    for (int i = 0; i < n; i++) { const double* y = x + i * MEMREC; Habit& h = m.hab[q][i]; m.who[q][i] = (i8)y[0]; h.kind = (u8)y[1]; h.sp.hold2 = (i8)y[2]; h.sp.holdTop = (i8)y[3]; h.sp.dangerN = (i8)y[4]; for (int k = 0; k < NF; k++) h.w[k] = y[5 + k]; h.q = y[5 + NF]; }
+    fitIn(m.fit[q], x + MAXMEM * MEMREC);
   }
 }
-// after a hand, its position and record set by position(): what it says about each seat, `most` ideas each, over what
-// remember was given; out through mem() in the same form
-EXPORT(learn) void learn(int most) {
-  static Memory m; if (g_memOn) m = g_mem; else for (int q = 0; q < 4; q++) { m.n[q] = 0; m.fit[q].on = false; }
-  searchLearn(*S, m, most);
+static void seatsOut(const Memory& m) {
   for (int q = 1; q < 4; q++) {
-    double* x = g_memio + (q - 1) * (1 + MAXMEM * MEMREC + FITREC); x[0] = m.n[q]; x++;
+    double* x = g_memio + (q - 1) * SEATREC; x[0] = m.n[q]; x++;
     for (int i = 0; i < m.n[q]; i++) { double* y = x + i * MEMREC; const Habit& h = m.hab[q][i]; const bool w = m.who[q][i] != 0; y[0] = w; y[1] = w ? h.kind : 0; y[2] = h.sp.hold2; y[3] = h.sp.holdTop; y[4] = h.sp.dangerN; for (int k = 0; k < NF; k++) y[5 + k] = w && (h.kind == H_S || h.kind == H_FIT) ? h.w[k] : 0; y[5 + NF] = w && h.kind == H_FIT ? h.q : 0; }
-    x += MAXMEM * MEMREC; const FitPost& f = m.fit[q]; x[0] = f.on; if (f.on) for (int a = 0, k = 1 + ND; a < ND; a++) { x[1 + a] = f.t[a]; for (int b = 0; b <= a; b++, k++) x[k] = f.P[a][b]; }
+    fitOut(m.fit[q], x + MAXMEM * MEMREC);
   }
 }
+static void peopleOut() { g_memio[PEOPLE] = g_people.n; for (int i = 0; i < 3; i++) g_memio[PEOPLE + 1 + i] = g_people.kind[i]; fitOut(g_people.fit, g_memio + PEOPLE + 4); }
+// what is known from now on, for the advice and for what follows
+EXPORT(remember) void remember() {
+  seatsIn(g_mem); g_memOn = false; for (int q = 1; q < 4; q++) if (g_mem.n[q] > 0) g_memOn = true; g_mem.n[0] = 0; g_mem.fit[0].n = 0;
+  g_people.n = g_memio[PEOPLE]; for (int i = 0; i < 3; i++) g_people.kind[i] = g_memio[PEOPLE + 1 + i]; fitIn(g_people.fit, g_memio + PEOPLE + 4); g_peopleOn = g_people.n > 0;
+}
+// after a hand, its position and record set by position(): what it says about each seat, `most` ideas each (the seats' part
+// and the last three numbers of mem())
+EXPORT(learn) void learn(int most) { searchLearn(*S, g_got, most); seatsOut(g_got.m); for (int q = 1; q < 4; q++) g_memio[FRESH + q - 1] = g_got.fresh[q]; }
+// what learn gave (of one thread, or put together from several), in mem(): taken into what remember was given; out through
+// mem(), as remember takes it
+EXPORT(merge) void merge() { seatsIn(g_got.m); g_got.m.n[0] = 0; for (int q = 1; q < 4; q++) g_got.fresh[q] = g_memio[FRESH + q - 1]; memoryAdd(g_mem, &g_people, g_got, SearchOpt().turn); seatsOut(g_mem); peopleOut(); }
+// the others have left the table (as remember was given them): out as merge does, with nobody at the seats
+EXPORT(leave) void leave() { for (int q = 1; q < 4; q++) peopleAdd(g_people, g_mem, q); memoryClear(g_mem); seatsOut(g_mem); peopleOut(); }
 // more of the search's settings (search.h SearchOpt)
 EXPORT(tune) void tune(double fit, double recall, double near, int gap) { S->o.fit = fit; S->o.recall = recall; S->o.near = near; S->o.gap = gap; }
+static void known() { if (g_memOn) S->mem = &g_mem; if (g_peopleOn) S->people = &g_people; }
 // what you are after: points (ev 1) with `bonus` more for going out first, or going out first alone (ev 0)
 EXPORT(aim) void aim(int ev, double bonus) { S->o.ev = ev; S->o.bonus = bonus; }
 // the position: io = [your cards (2), cards each seat has (4), swap game, table: type, key, cards (2), whose, who passed,
@@ -80,7 +97,7 @@ EXPORT(position) int position(int seed, double temp, double slip, double beta, d
   for (int i = 0; i < ne; i++) { const int a = 17 + 4 * i; ev[i].seat = g_io[a]; ev[i].set = setAt(a + 1); ev[i].n = g_io[a + 3]; }
   Combo t = mk(setAt(9), g_io[7], g_io[8]);
   searchPrep(*S, setAt(0), g_io + 2, ev, ne, g_io[6], t, g_io[11], g_io[12], g_io[13] != 0, setAt(14));
-  searchInit(*S, (u32)seed); if (g_memOn) S->mem = &g_mem;
+  searchInit(*S, (u32)seed); known();
   return S->nh;
 }
 // what it made of the record (for tests): io = [choices of the others it can conclude from, then for each seat: cards it
@@ -104,7 +121,7 @@ EXPORT(plays) int plays() {
 static u64 g_mine = 0, g_gave[MAXPLAY];
 EXPORT(swapSet) int swapSet(int seed, double habit) {
   g_mine = setAt(0); g_n = g_io[2] < MAXPLAY ? g_io[2] : MAXPLAY; for (int i = 0; i < g_n; i++) g_gave[i] = setAt(3 + 2 * i);
-  S->o.habit = habit; S->o.stop = 0; S->o.oppTemp = 0; S->o.chains = 1; searchInit(*S, (u32)seed); S->nh = 0; if (g_memOn) S->mem = &g_mem; return g_n;
+  S->o.habit = habit; S->o.stop = 0; S->o.oppTemp = 0; S->o.chains = 1; searchInit(*S, (u32)seed); S->nh = 0; known(); return g_n;
 }
 EXPORT(swaps) int swaps(int count, int aliveLo, int aliveHi) {
   if (count > MAXDEALS) count = MAXDEALS;
@@ -116,7 +133,7 @@ EXPORT(swaps) int swaps(int count, int aliveLo, int aliveHi) {
     u64 h[4] = {g_mine, 0, 0, 0}, gave[4]; for (int i = 0; i < 39; i++) h[1 + i / 13] |= 1ull << k[i];
     for (int q = 1; q < 4; q++) gave[q] = othersSwap(h[q], r);
     const u32 mix = r.next(); S->cc = 0;
-    for (int q = 1; q < 4; q++) S->who[0][q] = (i8)drawType(*S, q, S->hab[0][q]);
+    for (int q = 1; q < 4; q++) S->who[0][q] = (i8)drawType(*S, q, S->hab[0][q], S->rec[0][q]);
     for (int i = 0; i < g_n; i++) if (alive >> i & 1) {
       u64 x[4] = {h[0], h[1], h[2], h[3]}; gave[0] = g_gave[i]; Rng m(mix); swapCards(x, gave, m);
       int cur = 0; for (int q = 0; q < 4; q++) if (x[q] & 1) cur = q;

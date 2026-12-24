@@ -46,7 +46,8 @@ struct SearchOpt {
   int ev = 1; double bonus = 0;   // your aim: points, with so many more for going out first; or (ev 0) going out first
   int stop = 0;           // > 0: a simulated game ends at your stop-th choice after this play, worth what the network says then
   double habit = 0;       // how likely, before anything is seen, one of the others is a player of habits
-  double recall = 0.7;    // how likely it is still the player remembered (see Memory)
+  double recall = 0.85;   // how likely it is still the player remembered (see Memory)
+  double turn = 0.5;      // (after a hand: someone else sits there when more of the ideas than this are new ones)
   double near = 0.08;     // how far such a player's weights may be from those remembered
   double away = 0.05;     // of those: someone away, the game playing for them
   double hslip = 0.2;     // the chance that such a player does something else for once
@@ -57,11 +58,18 @@ struct SearchOpt {
 };
 // What was learned of each seat in the hands before this one: a handful of ideas of what kind of player sits there, the
 // more of them alike the surer. A new hand starts from these (and, in case someone else sits there now, from no idea).
-// fit: what its weights are taken to be if it is of the kind H_FIT, learned hand after hand: the most likely ones t, and how
-// sure (P, the inverse of the covariance).
+// fit: what its plays say about its weights if it is of the kind H_FIT, over n hands: J how sure they make them (precision
+// added), b = J x the weights they point to.
 #define MAXMEM 64
-struct FitPost { bool on; double t[ND], P[ND][ND]; };
-struct Memory { int n[4]; i8 who[4][MAXMEM]; Habit hab[4][MAXMEM]; FitPost fit[4]; };
+struct FitSeen { double n, b[ND], J[ND][ND]; };
+struct Memory { int n[4]; i8 who[4][MAXMEM]; Habit hab[4][MAXMEM]; FitSeen fit[4]; };
+// What one hand adds: ideas after it, what it says about the weights, and how many of the ideas are new ones, not remembered
+// (many: someone else has taken the seat)
+struct Learned { Memory m; double fresh[4]; };
+// Everyone met so far, at this table and before: how many, how many of them were like the network, of habits, of the kind
+// H_FIT; and what their plays say about the weights people here have. New players are expected to be like them.
+struct People { double n, kind[3]; FitSeen fit; };
+struct FitPost { double t[ND], P[ND][ND], L[ND][ND]; };   // weights: the most likely ones, how sure (inverse covariance), its root
 #define MAXH 120
 struct Seen { Game g; Combo m; u64 later; };   // the position someone else played in, what they played, their cards played from then on
 struct Search {
@@ -69,22 +77,62 @@ struct Search {
   int nh; Seen h[MAXH];
   int nc; u64 ch[32][4]; double lw[32][4]; int at; bool ready;
   i8 who[32][4]; Habit hab[32][4];                // each chain's idea of each seat: 0 the network's equal, 1 a player of habits hab
-  const Memory* mem;
+  i8 rec[32][4];                                  // (1: an idea remembered, not a new one)
+  const Memory* mem; const People* people;
+  FitPost any, post[4]; double share[3]; bool known;   // what new players are expected to be like, the seats' own weights
   const i8* fixWho; const Habit* fixHab;          // (tests: what each seat really is, when the search is to be told)
   List L; int cc;                                 // (cc: the chain the deal being played out came from)
   Scratch w; Rng r{1};
   long evals;
 };
 
-static void fitPrior(FitPost& f) { f.on = true; for (int a = 0, k = 0; a < ND; a++) { f.t[a] = FIT_T[a]; for (int b = 0; b <= a; b++, k++) f.P[a][b] = f.P[b][a] = FIT_P[k]; } }
 // A = L L' (A positive; only its lower half is looked at)
 static void cholesky(const double (*A)[ND], double (*L)[ND]) {
   for (int a = 0; a < ND; a++) for (int b = 0; b <= a; b++) { double s = A[a][b]; for (int c = 0; c < b; c++) s -= L[a][c] * L[b][c]; L[a][b] = a == b ? __builtin_sqrt(s > 1e-9 ? s : 1e-9) : s / L[b][b]; }
 }
 static void backL(const double (*L)[ND], const double* y, double* x) { for (int a = ND - 1; a >= 0; a--) { double s = y[a]; for (int c = a + 1; c < ND; c++) s -= L[c][a] * x[c]; x[a] = s / L[a][a]; } }   // L' x = y
+static void solve(const double (*L)[ND], const double* g, double* x) { double y[ND]; for (int a = 0; a < ND; a++) { double s = g[a]; for (int c = 0; c < a; c++) s -= L[a][c] * y[c]; y[a] = s / L[a][a]; } backL(L, y, x); }   // L L' x = g
+static void inverse(const double (*A)[ND], double (*B)[ND]) { double L[ND][ND], e[ND], x[ND]; cholesky(A, L); for (int a = 0; a < ND; a++) { for (int b = 0; b < ND; b++) e[b] = a == b; solve(L, e, x); for (int b = 0; b < ND; b++) B[b][a] = x[b]; } for (int a = 0; a < ND; a++) for (int b = 0; b < a; b++) B[a][b] = B[b][a] = (B[a][b] + B[b][a]) / 2; }
+#define B2_ALL(a, b) for (int a = 0; a < ND; a++) for (int b = 0; b < ND; b++)
+static void simPrior(double (*P)[ND]) { for (int a = 0, k = 0; a < ND; a++) for (int b = 0; b <= a; b++, k++) P[a][b] = P[b][a] = FIT_P[k]; }
+// Players differ from each other by WITHIN of the spread of the simulated ones (FIT_P), and the average player of a place
+// from theirs by the rest: that is learned from the people met.
+#define WITHIN 0.4
+// what a new player's weights are likely to be
+static void fitAny(const People* pp, FitPost& f) {
+  double P[ND][ND], C[ND][ND], M[ND][ND], h[ND]; simPrior(P);
+  if (!pp || pp->fit.n <= 0) { for (int a = 0; a < ND; a++) f.t[a] = FIT_T[a]; B2_ALL(a, b) f.P[a][b] = P[a][b]; cholesky(f.P, f.L); return; }
+  inverse(P, C); for (int a = 0; a < ND; a++) { h[a] = pp->fit.b[a]; for (int b = 0; b < ND; b++) { h[a] += P[a][b] / (1 - WITHIN) * FIT_T[b]; M[a][b] = P[a][b] / (1 - WITHIN) + pp->fit.J[a][b]; } }
+  double L[ND][ND], V[ND][ND]; cholesky(M, L); solve(L, h, f.t); inverse(M, V); B2_ALL(a, b) V[a][b] += WITHIN * C[a][b]; inverse(V, f.P); cholesky(f.P, f.L);
+}
+// ... of a player whose plays have said e
+static void fitOf(const FitPost& any, const FitSeen& e, FitPost& f) {
+  double h[ND]; for (int a = 0; a < ND; a++) { h[a] = e.b[a]; for (int b = 0; b < ND; b++) { h[a] += any.P[a][b] * any.t[b]; f.P[a][b] = any.P[a][b] + e.J[a][b]; } }
+  cholesky(f.P, f.L); solve(f.L, h, f.t);
+}
+// a player gone (seat q of M): one more of the people met
+static void peopleAdd(People& pp, const Memory& M, int q) {
+  if (!M.n[q]) return;
+  double k[3] = {0, 0, 0}; for (int i = 0; i < M.n[q]; i++) k[!M.who[q][i] ? 0 : M.hab[q][i].kind == H_FIT ? 2 : 1] += 1.0 / M.n[q];
+  pp.n += 1; for (int i = 0; i < 3; i++) pp.kind[i] += k[i];
+  const FitSeen& e = M.fit[q]; if (e.n <= 0) return;
+  double P[ND][ND], A[ND][ND], x[ND], K[ND][ND]; simPrior(P); B2_ALL(a, b) P[a][b] = P[a][b] / WITHIN + e.J[a][b]; inverse(P, A);
+  for (int a = 0; a < ND; a++) { x[a] = 0; for (int b = 0; b < ND; b++) x[a] += A[a][b] * e.b[b]; } B2_ALL(a, b) { K[a][b] = 0; for (int c = 0; c < ND; c++) K[a][b] += A[a][c] * e.J[c][b]; }
+  for (int a = 0; a < ND; a++) { double s = e.b[a]; for (int b = 0; b < ND; b++) s -= e.J[a][b] * x[b]; pp.fit.b[a] += s; for (int b = 0; b < ND; b++) { double y = e.J[a][b]; for (int c = 0; c < ND; c++) y -= e.J[a][c] * K[c][b]; pp.fit.J[a][b] += y; } }
+  pp.fit.n += 1;
+  if (pp.fit.n > 400) { const double z = 400 / pp.fit.n; pp.fit.n *= z; for (int a = 0; a < ND; a++) { pp.fit.b[a] *= z; for (int b = 0; b < ND; b++) pp.fit.J[a][b] *= z; } }   // (so that it keeps following them)
+  if (pp.n > 400) { const double z = 400 / pp.n; pp.n *= z; for (int i = 0; i < 3; i++) pp.kind[i] *= z; }
+}
+// what the search takes the others for before it looks at the hand (S.mem, S.people)
+static void searchKnow(Search& S) {
+  fitAny(S.people, S.any);
+  for (int q = 0; q < 4; q++) if (S.mem && S.mem->fit[q].n > 0) fitOf(S.any, S.mem->fit[q], S.post[q]); else S.post[q] = S.any;
+  const double w[3] = {(1 - S.o.fit) * (1 - S.o.habit), (1 - S.o.fit) * S.o.habit, S.o.fit}; for (int i = 0; i < 3; i++) S.share[i] = S.people ? (10 * w[i] + S.people->kind[i]) / (10 + S.people->n) : w[i];
+  S.known = true;
+}
 // weights as likely as f makes them
 static void drawFit(Rng& r, const FitPost& f, Habit& h) {
-  double L[ND][ND], z[ND], x[ND]; cholesky(f.P, L); for (int a = 0; a < ND; a++) z[a] = bell(r); backL(L, z, x);
+  double z[ND], x[ND]; for (int a = 0; a < ND; a++) z[a] = bell(r); backL(f.L, z, x);
   h.kind = H_FIT; for (int a = 0; a < NF; a++) h.w[a] = f.t[a] + x[a]; h.q = f.t[NF] + x[NF];
 }
 // what a player of the kind H_FIT thinks of each of the n plays C (out: the network's results for them)
@@ -128,17 +176,18 @@ static double explain(Search& S, int q, u64 H, const Habit* hb) {
 }
 // (hands[me]: the cards left over, when more cards have not been seen than the others hold: some were played unread)
 static void randomDeal(Search& S, u64* hands);
-// an idea of what kind of player seat q is, before looking at this hand: remembered, or any
-static int drawType(Search& S, int q, Habit& h) {
-  const Memory* M = S.mem; const int n = M ? M->n[q] : 0;
+// an idea of what kind of player seat q is, before looking at this hand: remembered (old), or any
+static int drawType(Search& S, int q, Habit& h, i8& old) {
+  const Memory* M = S.mem; const int n = M ? M->n[q] : 0; if (!S.known) searchKnow(S);
+  old = 0;
   if (n > 0 && S.r.uni() < S.o.recall) {
-    const int i = S.r.below(n); if (!M->who[q][i]) return 0;
-    h = M->hab[q][i]; if (h.kind == H_FIT && M->fit[q].on) { drawFit(S.r, M->fit[q], h); return 1; }
+    const int i = S.r.below(n); old = 1; if (!M->who[q][i]) return 0;
+    h = M->hab[q][i]; if (h.kind == H_FIT) { drawFit(S.r, S.post[q], h); return 1; }
     if (h.kind == H_S && S.r.below(2)) for (int k = 0; k < NF; k++) h.w[k] *= 1 + S.o.near * bell(S.r);   // (a little different, or they would soon all be the same)
     return 1;
   }
-  if (S.o.fit > 0 && S.r.uni() < S.o.fit) { static B2_TLS FitPost any; if (!any.on) fitPrior(any); drawFit(S.r, M && M->fit[q].on ? M->fit[q] : any, h); return 1; }
-  if (S.r.uni() >= S.o.habit) return 0;
+  const double u = S.r.uni(); if (u < S.share[0]) return 0;
+  if (u < S.share[0] + S.share[2]) { drawFit(S.r, S.any, h); return 1; }
   randomHabit(S.r, h, S.o.away); return 1;
 }
 static void randomDeal(Search& S, u64* hands) {
@@ -150,10 +199,10 @@ static void randomDeal(Search& S, u64* hands) {
 // one step of a chain: 1 to 3 cards exchanged between two of the others (or one of them and the cards left over)
 static void chainStep(Search& S, int c) {
   if (S.o.habit > 0 && !S.fixWho && S.r.below(5) == 0) {   // now and then another idea of what kind of player one of them is
-    const int q = (S.me + 1 + S.r.below(3)) & 3; static B2_TLS Habit h; const int w = drawType(S, q, h);
-    if (!w && !S.who[c][q]) return;
+    const int q = (S.me + 1 + S.r.below(3)) & 3; static B2_TLS Habit h; i8 old; const int w = drawType(S, q, h, old);
+    if (!w && !S.who[c][q] && old == S.rec[c][q]) return;
     const double l = explain(S, q, S.ch[c][q], w ? &h : 0), lu = B2_LOG((S.r.next() + 1.0) / 4294967297.0);
-    if (l - S.lw[c][q] >= lu) { S.who[c][q] = (i8)w; if (w) S.hab[c][q] = h; S.lw[c][q] = l; }
+    if (l - S.lw[c][q] >= lu) { S.who[c][q] = (i8)w; S.rec[c][q] = old; if (w) S.hab[c][q] = h; S.lw[c][q] = l; }
     return;
   }
   #define B2_HAB(q) (S.who[c][q] ? &S.hab[c][q] : 0)
@@ -176,12 +225,12 @@ static void chainStep(Search& S, int c) {
   if (la + lb - old < lu) return;
   H[a] = na; H[b] = nb; S.lw[c][a] = la; S.lw[c][b] = lb;
 }
-static void searchInit(Search& S, u32 seed) { S.r = Rng(seed); S.nc = S.o.chains > 32 ? 32 : S.o.chains; S.at = 0; S.ready = false; S.evals = 0; S.fixWho = 0; S.fixHab = 0; S.mem = 0; }
+static void searchInit(Search& S, u32 seed) { S.r = Rng(seed); S.nc = S.o.chains > 32 ? 32 : S.o.chains; S.at = 0; S.ready = false; S.evals = 0; S.fixWho = 0; S.fixHab = 0; S.mem = 0; S.people = 0; S.known = false; }
 static void searchBurn(Search& S) {
   int any = 0; for (int k = 0; k < S.nh; k++) any++;
   for (int c = 0; c < S.nc; c++) {
     randomDeal(S, S.ch[c]); S.lw[c][S.me] = 0;
-    for (int q = 0; q < 4; q++) { S.who[c][q] = q == S.me ? 0 : (i8)drawType(S, q, S.hab[c][q]); if (S.fixWho) { S.who[c][q] = S.fixWho[q]; S.hab[c][q] = S.fixHab[q]; } }
+    for (int q = 0; q < 4; q++) { S.rec[c][q] = 0; S.who[c][q] = q == S.me ? 0 : (i8)drawType(S, q, S.hab[c][q], S.rec[c][q]); if (S.fixWho) { S.who[c][q] = S.fixWho[q]; S.hab[c][q] = S.fixHab[q]; } }
     if (S.o.beta > 0 && any) { for (int q = 0; q < 4; q++) S.lw[c][q] = q == S.me ? 0 : explain(S, q, S.ch[c][q], B2_HAB(q)); for (int i = 0; i < S.o.burn; i++) chainStep(S, c); }
   }
   S.ready = true;
@@ -192,7 +241,7 @@ static void nextDeal(Search& S, Game& x) {
   if (S.o.habit <= 0 && (S.o.beta <= 0 || !S.nh)) { S.cc = -1; u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) if (q != S.me) x.hand[q] = h[q]; return; }
   if (!S.ready) searchBurn(S);
   const int c = S.cc = S.at; S.at = (S.at + 1) % S.nc;
-  if (S.o.beta <= 0 || !S.nh) { u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) if (q != S.me) { S.ch[c][q] = h[q]; S.who[c][q] = (i8)drawType(S, q, S.hab[c][q]); if (S.fixWho) { S.who[c][q] = S.fixWho[q]; S.hab[c][q] = S.fixHab[q]; } } }
+  if (S.o.beta <= 0 || !S.nh) { u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) if (q != S.me) { S.ch[c][q] = h[q]; S.who[c][q] = (i8)drawType(S, q, S.hab[c][q], S.rec[c][q]); if (S.fixWho) { S.who[c][q] = S.fixWho[q]; S.hab[c][q] = S.fixHab[q]; } } }
   else
   for (int i = 0; i < S.o.thin; i++) chainStep(S, c);
   for (int q = 0; q < 4; q++) if (q != S.me) x.hand[q] = S.ch[c][q];
@@ -240,9 +289,10 @@ static double playOutNet(Search& S, Game& x) {
 
 // Learning H_FIT's weights from a hand: each choice seat q had in it, with each of a few hands it may have held (`hands`,
 // from the chains; its cards now, at the end), is a multinomial choice; the most likely weights given these and what was
-// known before (f), by Newton's method, and how sure they are.
+// known before (f), by Newton's method; e: what the hand says about them.
 #define FITHANDS 12
-static void fitLearn(Search& S, int q, const u64* hands, int nh, FitPost& f) {
+static void fitLearn(Search& S, int q, const u64* hands, int nh, const FitPost& f, FitSeen& e) {
+  e.n = 0; for (int a = 0; a < ND; a++) { e.b[a] = 0; for (int b = 0; b < ND; b++) e.J[a][b] = 0; }
   struct Dec { int n, pick; float x[40][ND]; };
   static B2_TLS Dec D[MAXH / 2]; int nd = 0;   // (as many as fit; most seats have 4 to 8 choices a hand)
   int own = 0; for (int k = 0; k < S.nh; k++) if (S.h[k].g.cur == q) own++;
@@ -273,27 +323,39 @@ static void fitLearn(Search& S, int q, const u64* hands, int nh, FitPost& f) {
     }
     for (int a = 0; a < ND; a++) for (int b = 0; b < a; b++) H[b][a] = H[a][b];
     if (it == 19) break;
-    double y[ND], x[ND], u[ND]; cholesky(H, L); for (int a = 0; a < ND; a++) { double s = g[a]; for (int c = 0; c < a; c++) s -= L[a][c] * y[c]; y[a] = s / L[a][a]; } backL(L, y, x);
+    double x[ND], u[ND]; cholesky(H, L); solve(L, g, x);
     bool on = false; double st = 1; for (int k = 0; k < 10; k++, st /= 2) { for (int a = 0; a < ND; a++) u[a] = t[a] + st * x[a]; const double o = good(u); if (o > cur) { on = o - cur > 1e-3; cur = o; for (int a = 0; a < ND; a++) t[a] = u[a]; break; } }
     if (!on) it = 18;   // (once more, for how sure it is at the end)
   }
-  for (int a = 0; a < ND; a++) { f.t[a] = t[a]; for (int b = 0; b < ND; b++) f.P[a][b] = H[a][b]; }
+  e.n = 1; for (int a = 0; a < ND; a++) for (int b = 0; b < ND; b++) { e.J[a][b] = H[a][b] - f.P[a][b]; e.b[a] += H[a][b] * t[b] - f.P[a][b] * f.t[b]; }
 }
-// after a hand (its position and record in S as for the advice): what it says about each seat, for the hands to come;
-// at most `most` ideas a seat, over what M held
-static void searchLearn(Search& S, Memory& M, int most) {
-  static B2_TLS Memory T; static B2_TLS u64 hands[4][FITHANDS]; int nk = 0; for (int q = 0; q < 4; q++) { T.n[q] = 0; T.fit[q] = M.fit[q]; }
+// after a hand (its position and record in S as for the advice): what it says about each seat, over what S.mem and S.people
+// hold; `most` ideas a seat
+static void searchLearn(Search& S, Learned& T, int most) {
+  static B2_TLS u64 hands[4][FITHANDS]; int nk = 0; for (int q = 0; q < 4; q++) { T.m.n[q] = 0; T.m.fit[q].n = 0; T.fresh[q] = 0; }
   if (most > MAXMEM) most = MAXMEM;
   if (!S.ready) searchBurn(S);
   const int every = most / FITHANDS > 1 ? most / FITHANDS : 1;
-  for (int k = 0; T.n[(S.me + 1) & 3] < most; k++) {
+  for (int k = 0; T.m.n[(S.me + 1) & 3] < most; k++) {
     const int c = k % S.nc; for (int i = 0; i < S.o.gap; i++) chainStep(S, c);
     if (k % every == 0 && nk < FITHANDS) { for (int q = 0; q < 4; q++) hands[q][nk] = S.ch[c][q]; nk++; }
-    for (int q = 0; q < 4; q++) if (q != S.me && T.n[q] < most) { T.who[q][T.n[q]] = S.who[c][q]; T.hab[q][T.n[q]++] = S.hab[c][q]; }
+    for (int q = 0; q < 4; q++) if (q != S.me && T.m.n[q] < most) { T.m.who[q][T.m.n[q]] = S.who[c][q]; T.m.hab[q][T.m.n[q]++] = S.hab[c][q]; if (!S.rec[c][q]) T.fresh[q] += 1.0 / most; }
   }
-  if (S.o.fit > 0) for (int q = 0; q < 4; q++) if (q != S.me) { if (!T.fit[q].on) fitPrior(T.fit[q]); fitLearn(S, q, hands[q], nk, T.fit[q]); }
-  M = T;
+  if (!S.known) searchKnow(S);
+  if (S.o.fit > 0) for (int q = 0; q < 4; q++) if (q != S.me) fitLearn(S, q, hands[q], nk, T.fresh[q] > S.o.turn ? S.any : S.post[q], T.m.fit[q]);
 }
+// ... taken into the memory of the table, M; a seat with someone new in it starts over, and who was there before goes with
+// the people met
+static void memoryAdd(Memory& M, People* pp, const Learned& T, double turn) {
+  for (int q = 0; q < 4; q++) {
+    if (!T.m.n[q]) continue;
+    const bool changed = M.n[q] > 0 && T.fresh[q] > turn; if (changed && pp) peopleAdd(*pp, M, q);
+    if (!M.n[q] || changed) { M.fit[q].n = 0; for (int a = 0; a < ND; a++) { M.fit[q].b[a] = 0; for (int b = 0; b < ND; b++) M.fit[q].J[a][b] = 0; } }
+    M.n[q] = T.m.n[q]; for (int i = 0; i < M.n[q]; i++) { M.who[q][i] = T.m.who[q][i]; M.hab[q][i] = T.m.hab[q][i]; }
+    if (T.m.fit[q].n > 0) { M.fit[q].n += T.m.fit[q].n; for (int a = 0; a < ND; a++) { M.fit[q].b[a] += T.m.fit[q].b[a]; for (int b = 0; b < ND; b++) M.fit[q].J[a][b] += T.m.fit[q].J[a][b]; } }
+  }
+}
+static void memoryClear(Memory& M) { for (int q = 0; q < 4; q++) { M.n[q] = 0; M.fit[q].n = 0; } }
 
 // ---- the position from what was seen of the hand so far (the page's record; plays may be missing or not read) ----
 struct Ev { int seat; u64 set; int n; };   // in order: who, the cards (0: not read), how many (0: PASS)

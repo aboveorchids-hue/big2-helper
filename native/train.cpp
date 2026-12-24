@@ -2,7 +2,7 @@
 // Tables: four seats of the network, or some seats taken by earlier versions of it and by hand-written players of random
 // habits (players.h, O_STYLE), so it learns to do well against many ways of playing, not one. Half the games start with
 // a swap. On every core; run for hours:
-//   train out=<folder> hours=8 [w1=512 w2=64 w3=64] [init=net.bin] [lr=1e-3] [lr1=5e-5] [lambda=1] [temp=0.7] [self=0.45]
+//   train out=<folder> hours=8 (of the processor) [w1=512 w2=64 w3=64] [init=net.bin] [lr=1e-3] [lr1=5e-5] [lambda=1] [temp=0.7] [self=0.45]
 //     [branch=0.2: how often one of the network's choices is tried every way, for each of its seats]
 #define B2_TLS thread_local
 #include "players.h"
@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <string>
 #include <thread>
@@ -209,7 +210,8 @@ int main(int argc, char** argv) {
   std::vector<std::vector<Sample>> S(T); std::vector<std::array<double, 3>> LS(T); std::vector<std::array<double, 4>> ER(T);
   std::barrier bar(T); std::atomic<bool> stop{false};
   const auto t0 = std::chrono::steady_clock::now();
-  auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+  // (its own time: what it got of the processor, over its threads; so it can be paused, or run behind other work)
+  auto secs = [&] { timespec c; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c); return (c.tv_sec + c.tv_nsec / 1e9) / T; }; (void)t0;
   double lr = lr0; long it = 0; double lsum[3] = {0, 0, 0}; double tEval = 0, tLog = 0; long games = 0; std::atomic<long> gcount{0};
   int phase = 0, evKind = 0; bool evSwap = false; static const int EK[6] = {O_SMART, O_S, O_NOISY, O_STYLE, O_RULE, O_GREEDY};
   const int evDeals = (int)argN("evdeals", 1200); const double evEvery = argN("every", 600);
