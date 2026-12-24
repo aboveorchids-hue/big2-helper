@@ -318,7 +318,7 @@ let adviseTimer = null;
 const LOAD_WAIT = 5000;
 // ---------- what the AI has learned of the three others in the hands before (nn.js remember) ----------
 // Kept for the table: from hand to hand, through a reload within MEM_KEEP; forgotten with 換桌.
-const MEMSTORE = "big2-table", MEM_KEEP = 60 * 60 * 1000, KINDS = ["規則型", "權重型", "先出多張型", "新手型", "代打"];
+const MEMSTORE = "big2-table", MEM_KEEP = 60 * 60 * 1000, KINDS = ["規則型", "權重型", "先出多張型", "新手型", "代打", "留大牌型", "搶牌權型"];
 let tableMem = null;
 try { const d = JSON.parse(localStorage.getItem(MEMSTORE) || "null"); if (d && Date.now() - d.t < MEM_KEEP) tableMem = d.mem; } catch (e) {}
 function memText(m) {

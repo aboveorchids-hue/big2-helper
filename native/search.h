@@ -49,6 +49,7 @@ struct SearchOpt {
   double recall = 0.7;    // how likely it is still the player remembered (see Memory)
   double away = 0.05;     // of those: someone away, the game playing for them
   double hslip = 0.2;     // the chance that such a player does something else for once
+  double hplay = 0;       // the same in the simulated games (it then plays as the network might, temperature 2)
   int chains = 8, burn = 60, thin = 8;
 };
 // What was learned of each seat in the hands before this one: a handful of ideas of what kind of player sits there, the
@@ -182,14 +183,14 @@ static double playOutNet(Search& S, Game& x) {
       applyMove(x, S.w.C[b]); continue;
     }
     const int q = x.cur;
-    if (q != S.me && S.cc >= 0 && S.who[S.cc][q]) {
+    if (q != S.me && S.cc >= 0 && S.who[S.cc][q] && !(S.o.hplay > 0 && S.r.uni() < S.o.hplay && S.hab[S.cc][q].kind != H_AUTO)) {
       S.L.n = fastCands(x, q, S.L.a); Combo c;
       if (S.hab[S.cc][q].kind == H_AUTO) c = autoMove(x, S.L);
       else if (!obviousC(x, q, S.L.a, S.L.n, c)) c = habitChoice(x, q, S.L, S.hab[S.cc][q]);
       applyMove(x, c);
     }
     else if (q == S.me) applyMove(x, netMove(S.N, x, q, S.w, S.r, 0, S.o.ev, S.o.bonus));
-    else applyMove(x, netMove(S.N, x, q, S.w, S.r, S.o.oppTemp));
+    else applyMove(x, netMove(S.N, x, q, S.w, S.r, S.cc >= 0 && S.who[S.cc][q] ? 2 : S.o.oppTemp));
   }
   return pointsFor(x, S.me);
 }

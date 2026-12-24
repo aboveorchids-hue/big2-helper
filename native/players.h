@@ -154,8 +154,10 @@ static Combo preferKeep(u64 H, const std::vector<Stat>& st, const Combo& card, d
 // ---- the opponents of test/match.js, and more kinds ----
 // smart, s, mix, noisy, greedy, pimc: as there. rule: ruleChoice. auto: the game playing for an absent player (代打: the
 // smallest single it can, PASS on anything else). style: a player of random habits (see below), new for each deal.
-enum { O_SMART, O_S, O_MIX, O_NOISY, O_GREEDY, O_PIMC, O_RULE, O_AUTO, O_STYLE, O_NN, O_N };
-static const char* ONAME[O_N] = {"smart", "s", "mix", "noisy", "greedy", "pimc", "rule", "auto", "style", "nn"};
+// saver, bully: two more ways people play (habits.h peopleMove). They came last: until then neither the training nor the
+// search knew them, and they showed how the advice does against someone it has no idea of
+enum { O_SMART, O_S, O_MIX, O_NOISY, O_GREEDY, O_PIMC, O_RULE, O_AUTO, O_STYLE, O_NN, O_SAVER, O_BULLY, O_N };
+static const char* ONAME[O_N] = {"smart", "s", "mix", "noisy", "greedy", "pimc", "rule", "auto", "style", "nn", "saver", "bully"};
 // style: a player of random habits (habits.h) who also slips now and then (plays one of its next best choices instead) or
 // passes for no reason
 struct Style { Habit h; double w[NF]; double slip = 0, lazy = 0; };
@@ -170,6 +172,7 @@ static Opp makeOpp(int kind, int seat, u64 dealSeed) {
   Opp o; o.r = Rng((u32)(dealSeed * 7919 + (u64)seat * 104729)); o.kind = kind;
   if (kind == O_MIX) o.kind = o.r.below(2) ? O_S : O_SMART;
   if (kind == O_STYLE) o.st = randomStyle(o.r);
+  if (kind == O_SAVER || kind == O_BULLY) { Habit& h = o.st.h; h.kind = kind == O_SAVER ? H_SAVER : H_BULLY; h.sp.hold2 = (i8)(3 + o.r.below(6)); h.sp.dangerN = (i8)(2 + o.r.below(4)); h.sp.holdTop = (i8)(8 + o.r.below(3)); }
   return o;
 }
 static Combo topS(const Game& g, int p, const List& L, const double* w, int rank) {   // the weighted player's rank-th best (0: best)
@@ -201,6 +204,7 @@ static Combo oppMove(const Game& g, int p, Opp& o, List& L) {
     return habitChoice(g, p, L, s.h);
   }
   if (lead && L.n == 1) return L.a[0];
+  if (o.kind == O_SAVER || o.kind == O_BULLY) return peopleMove(g, p, L, o.st.h);
   if (o.kind == O_SMART) return chooseSmart(g, p, L);
   if (o.kind == O_S) return chooseS(g, p, L, W0);
   if (o.kind == O_RULE) return ruleChoice(g, p, L);

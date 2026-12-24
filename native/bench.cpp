@@ -1,9 +1,10 @@
 // How good are the search's choices? Answered on a set of positions whose plays have been worked out beforehand, which
 // takes a small part of the games that whole matches would need.
 //   bench make <file> <positions> net=<your later plays> opp=<net of the network opponents> [deals=300]
+//   (a third of them against "strangers": players of ways neither the training nor the search knows, see players.h)
 //   bench test <file> <advice> [<advice> ...]          advice as in match.cpp: nn:net=... | search:net=...,deals=...
-// make: positions where you had a choice, from games against opponents of many kinds (networks with some chance in their
-// play, players of random habits). What every play is worth: the others' hands drawn from all that such opponents could
+// make: positions where you had a choice (one in five of all there were), from games against opponents of many kinds
+// (networks with some chance in their play, players of random habits). What every play is worth: the others' hands drawn from all that such opponents could
 // hold after playing as they did (a chain that starts from the real hands, so each deal is as likely as it should be),
 // the game played out with the real opponents' ways and the network for you.
 // test: the average worth of what each advice picks, against the network's own first choice.
@@ -22,6 +23,7 @@ static double probOf(const Game& g, int q, const Combo& m, Table& T, Scratch& w,
     netPlays(T.N, g, q, w.C, n, w.out); double b = -1e9, z = 0, p = 0; for (int i = 0; i < n; i++) b = std::max(b, (double)w.out[2 * i]);
     for (int i = 0; i < n; i++) { const double e = std::exp((w.out[2 * i] - b) / T.temp); z += e; if (is(w.C[i])) p += e; } return p / z;
   }
+  if (T.o[q].kind == O_SAVER || T.o[q].kind == O_BULLY) { const Combo c = oppMove(g, q, T.o[q], L); return is(c) ? 0.97 : 0.03 / 6; }
   const Style& s = T.o[q].st; genLegal(g, q, L); if (!L.n) return m.type == T_PASS ? 1 : 0;
   const int nH = cnt(g, q); for (int i = 0; i < L.n; i++) if (sizeOf(L.a[i]) == nH) return is(L.a[i]) ? 1 : 0;
   const bool lead = g.last.type == T_PASS; if (lead && L.n == 1) return is(L.a[0]) ? 1 : 0;
@@ -32,14 +34,15 @@ static double probOf(const Game& g, int q, const Combo& m, Table& T, Scratch& w,
 }
 static Combo moveOf(const Game& g, int q, Table& T, Ctx& c, Rng& r) { return T.net[q] ? netMove(T.N, g, q, c.S->w, r, T.temp) : oppMove(g, q, T.o[q], c.L); }
 
+static std::atomic<long> games{0}, choices{0};
 static void makePart(int id, int T, int want, const Hero& me, const Hero& on, int deals, u32 seed, std::vector<Pos>& out) {
   g_split = (SplitCache*)calloc(1, sizeof(SplitCache)); std::unique_ptr<Ctx> c(new Ctx); Search& S = *c->S; Rng r(seed * 7919u + id * 104729u);
   Net M; netBind(M, me.net.m.get(), me.net.nin, me.net.w1, me.net.w2, me.net.w3); Table tb; netBind(tb.N, on.net.m.get(), on.net.nin, on.net.w1, on.net.w2, on.net.w3);
   while ((int)out.size() < want / T) {
     u64 h[4]; dealHands(r.next(), h); const bool sw = r.below(2); if (sw) swapHands(h, r.next(), 0, false);
     int cur = 0; for (int q = 0; q < 4; q++) if (h[q] & 1) cur = q;
-    tb.temp = 0.5 + 1.5 * r.uni(); const int kind = r.below(2);
-    for (int q = 1; q < 4; q++) { tb.net[q] = kind == 0; tb.o[q] = makeOpp(O_STYLE, q, r.next()); }
+    const int kind = r.below(3); tb.temp = kind == 2 ? 3 + 4 * r.uni() : 0.5 + 1.5 * r.uni();
+    for (int q = 1; q < 4; q++) { const int z = r.below(3); tb.net[q] = kind == 0 || (kind == 2 && !z); tb.o[q] = makeOpp(kind == 2 ? (z == 1 ? O_SAVER : O_BULLY) : O_STYLE, q, r.next()); }
     Game g; newGame(g, h, cur, sw); std::vector<Seen> hist; std::vector<Ev> ev; std::vector<Game> mine; std::vector<int> nh, nev;
     for (int k = 0; k < 400 && g.winner < 0; k++) {
       const int p = g.cur; Combo m;
@@ -51,8 +54,9 @@ static void makePart(int id, int T, int want, const Hero& me, const Hero& on, in
       }
       ev.push_back({p, m.set, pc64(m.set)}); applyMove(g, m);
     }
-    if (mine.empty()) continue;
-    const int at = r.below((u32)mine.size()); Pos P; P.g = mine[at]; P.kind = kind; for (int q = 0; q < 4; q++) { P.who[q] = q && !tb.net[q]; P.hab[q] = q ? tb.o[q].st.h : Habit(); } P.ne = nev[at]; if (P.ne > MAXH) continue; for (int i = 0; i < P.ne; i++) P.ev[i] = ev[i];
+    games++; choices += (long)mine.size();
+    // (each choice taken with the same chance, whatever the rest of the game was like)
+    for (int at = 0; at < (int)mine.size() && (int)out.size() < want / T; at++) { if (r.uni() > 0.2) continue; Pos P; P.g = mine[at]; P.kind = kind; for (int q = 0; q < 4; q++) { P.who[q] = q && !tb.net[q]; P.hab[q] = q ? tb.o[q].st.h : Habit(); } P.ne = nev[at]; if (P.ne > MAXH) continue; for (int i = 0; i < P.ne; i++) P.ev[i] = ev[i];
     int n = fastCands(P.g, 0, S.w.C); if (P.g.last.type != T_PASS) S.w.C[n++] = PASS(); if (n > 64) continue;
     P.n = n; for (int i = 0; i < n; i++) { P.C[i] = S.w.C[i]; P.V[i] = 0; }
     const int nk = nh[at]; { u64 later[4] = {0, 0, 0, 0}; for (int k = nk - 1; k >= 0; k--) { const int q = hist[k].g.cur; later[q] |= hist[k].m.set; hist[k].later = later[q]; } }
@@ -73,6 +77,7 @@ static void makePart(int id, int T, int want, const Hero& me, const Hero& on, in
       for (int i = 0; i < n; i++) { Game x = base; applyMove(x, P.C[i]); Rng rr(rs); for (int q = 1; q < 4; q++) tb.o[q].r = Rng(rs + q); for (int k = 0; k < 400 && x.winner < 0; k++) applyMove(x, x.cur ? moveOf(x, x.cur, tb, *c, rr) : netMove(M, x, 0, S.w, rr, 0)); P.V[i] += (float)(pointsFor(x, 0) / deals); }
     }
     out.push_back(P);
+    }
   }
 }
 int main(int argc, char** argv) {
@@ -82,26 +87,37 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> a; for (int i = 4; i < argc; i++) { std::string s = argv[i]; size_t e = s.find('='); a[s.substr(0, e)] = s.substr(e + 1); }
     const Hero me = parse("nn:net=" + a["net"]), on = parse("nn:net=" + a["opp"]); const int want = atoi(argv[3]), deals = a.count("deals") ? atoi(a["deals"].c_str()) : 300; const u32 seed = getenv("SEED") ? atoi(getenv("SEED")) : 1;
     std::vector<std::vector<Pos>> out(T); for (int t = 0; t < T; t++) th.emplace_back([&, t] { makePart(t, T, want, me, on, deals, seed, out[t]); }); for (auto& t : th) t.join();
-    FILE* f = fopen(argv[2], "wb"); int n = 0, sz = sizeof(Pos); for (auto& o : out) n += (int)o.size(); fwrite(&n, 4, 1, f); fwrite(&sz, 4, 1, f); for (auto& o : out) for (auto& p : o) fwrite(&p, sizeof(Pos), 1, f); fclose(f); printf("%d positions\n", n); return 0;
+    FILE* f = fopen(argv[2], "wb"); int n = 0, sz = sizeof(Pos); for (auto& o : out) n += (int)o.size(); fwrite(&n, 4, 1, f); fwrite(&sz, 4, 1, f); for (auto& o : out) for (auto& p : o) fwrite(&p, sizeof(Pos), 1, f); fclose(f); printf("%d positions; you have %.2f choices a game\n", n, (double)choices / games); return 0;
   }
   FILE* f = fopen(argv[2], "rb"); int n, sz; if (!f || fread(&n, 4, 1, f) != 1 || fread(&sz, 4, 1, f) != 1 || sz != (int)sizeof(Pos)) { fprintf(stderr, "bad set\n"); return 1; }
   std::vector<Pos> P(n); if (fread(P.data(), sizeof(Pos), n, f) != (size_t)n) return 1; fclose(f);
   std::vector<Hero> H; H.push_back(parse(argv[3])); { Hero b = H[0]; b.name = "nn"; b.spec = "nn"; H.insert(H.begin(), b); } for (int i = 4; i < argc; i++) H.push_back(parse(argv[i]));
   if (getenv("N")) n = std::min(n, atoi(getenv("N"))); std::vector<std::vector<float>> R(H.size(), std::vector<float>(n)); std::vector<Info> I(H.size()); std::mutex mu; std::atomic<int> next{0};
+  // KEEP=<folder>: what each advice picked is kept there, and taken from there when asked for again
+  const char* keep = getenv("KEEP"); std::vector<char> had(H.size(), 0);
+  auto keepName = [&](size_t h) { std::string k = std::string(argv[2]) + " " + H[h].spec; if (H[h].spec == "nn") k += H[1].spec.substr(H[1].spec.find("net=")).substr(0, H[1].spec.substr(H[1].spec.find("net=")).find(',')); for (auto& x : k) if (!isalnum((unsigned char)x) && x != '=' && x != '.' && x != ',') x = '_'; return std::string(keep) + "/" + (k.size() > 200 ? k.substr(k.size() - 200) : k); };
+  if (keep) for (size_t h = 0; h < H.size(); h++) { FILE* f = fopen(keepName(h).c_str(), "rb"); if (!f) continue; double ms; if (fread(&ms, 8, 1, f) == 1 && fread(R[h].data(), 4, n, f) == (size_t)n) { had[h] = 1; I[h].ms = ms * n; } fclose(f); }
   for (int t = 0; t < T; t++) th.emplace_back([&] {
     g_split = (SplitCache*)calloc(1, sizeof(SplitCache)); std::unique_ptr<Ctx> c(new Ctx); std::vector<Info> in(H.size());
-    for (int i; (i = next++) < n; ) for (size_t h = 0; h < H.size(); h++) {
+    for (int i; (i = next++) < n; ) for (size_t h = 0; h < H.size(); h++) if (!had[h]) {
       c->ev.assign(P[i].ev, P[i].ev + P[i].ne); c->fixWho = P[i].who; c->fixHab = P[i].hab; const auto a = std::chrono::steady_clock::now(); const Combo m = heroMove(H[h], P[i].g, *c, 1000u + i, in[h]); in[h].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
       int k = -1; for (int j = 0; j < P[i].n; j++) if (same(P[i].C[j], m)) k = j; if (k < 0) for (int j = 0; j < P[i].n; j++) if (P[i].C[j].type == m.type && countsKey(P[i].C[j].set) == countsKey(m.set)) k = j; R[h][i] = k < 0 ? -99 : P[i].V[k];
     }
     std::lock_guard<std::mutex> l(mu); for (size_t h = 0; h < H.size(); h++) { I[h].deals += in[h].deals; I[h].dec += in[h].dec; I[h].ms += in[h].ms; }
   });
   for (auto& t : th) t.join();
+  if (keep) for (size_t h = 0; h < H.size(); h++) if (!had[h]) { FILE* f = fopen(keepName(h).c_str(), "wb"); const double ms = I[h].ms / n; if (f) { fwrite(&ms, 8, 1, f); fwrite(R[h].data(), 4, n, f); fclose(f); } }
   double best = 0; for (int i = 0; i < n; i++) best += *std::max_element(P[i].V, P[i].V + P[i].n) / n;
   double b0 = 0; for (int i = 0; i < n; i++) b0 += R[0][i] / n; printf("%d positions; the best play each time would gain %+.3f a decision over the network's first choice (part of it luck in working them out)\n", n, best - b0);
   for (size_t h = 1; h < H.size(); h++) {
-    double m[3] = {0, 0, 0}, s = 0, k[3] = {0, 0, 0}; int diff = 0; for (int i = 0; i < n; i++) { const double d = R[h][i] - R[0][i]; m[2] += d; s += d * d; k[2]++; m[P[i].kind] += d; k[P[i].kind]++; if (d) diff++; }
-    const double a = m[2] / n, se = std::sqrt((s / n - a * a) / n); std::string nm = H[h].spec; const size_t q = nm.find("net="); if (q != std::string::npos) { const size_t e = nm.find(',', q); nm = nm.substr(0, q) + (e == std::string::npos ? "" : nm.substr(e + 1)); }
-    printf("%-58s %+.3f ± %.3f a decision (networks %+.3f, habits %+.3f)  other choice %.0f%%  %.0f ms\n", nm.c_str(), a, se, m[0] / k[0], m[1] / k[1], 100.0 * diff / n, I[h].ms / n);
+    double m[4] = {0, 0, 0, 0}, s = 0, k[4] = {0, 0, 0, 0}, sq[4] = {0, 0, 0, 0}; int diff = 0; for (int i = 0; i < n; i++) { const double d = R[h][i] - R[0][i]; m[3] += d; s += d * d; k[3]++; m[P[i].kind] += d; sq[P[i].kind] += d * d; k[P[i].kind]++; if (d) diff++; }
+    const double a = m[3] / n, se = std::sqrt((s / n - a * a) / n); std::string nm = H[h].spec; const size_t q = nm.find("net="); if (q != std::string::npos) { const size_t e = nm.find(',', q); nm = nm.substr(0, q) + (e == std::string::npos ? "" : nm.substr(e + 1)); }
+    auto e = [&](int j) { const double x = m[j] / std::max(1.0, k[j]); return std::sqrt((sq[j] / std::max(1.0, k[j]) - x * x) / std::max(1.0, k[j])); };
+    printf("%-52s %+.3f ± %.3f a decision (networks %+.2f±%.2f, habits %+.2f±%.2f, strangers %+.2f±%.2f)  other %.0f%%  %.0f ms", nm.c_str(), a, se, m[0] / k[0], e(0), m[1] / k[1], e(1), m[2] / std::max(1.0, k[2]), e(2), 100.0 * diff / n, I[h].ms / n);
+    if (h > 1) {   // against the first advice, on the same positions
+      double v[4] = {0, 0, 0, 0}, v2[4] = {0, 0, 0, 0}; for (int i = 0; i < n; i++) { const double d = R[h][i] - R[1][i]; v[3] += d; v2[3] += d * d; v[P[i].kind] += d; v2[P[i].kind] += d * d; }
+      printf("   vs first"); const char* nm3[4] = {" n", " h", " s", ""}; for (int j : {3, 0, 1, 2}) { const double c = std::max(1.0, k[j]), x = v[j] / c; printf("%s %+.3f±%.3f", nm3[j], x, std::sqrt((v2[j] / c - x * x) / c)); }
+    }
+    printf("\n"); fflush(stdout);
   }
 }

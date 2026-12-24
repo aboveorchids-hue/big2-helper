@@ -203,6 +203,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < (size_t)W3 * W2; i++) N.C[i] = (float)(gauss(r) * std::sqrt(2.0 / W2));
     for (size_t i = 0; i < (size_t)NOUT * W3; i++) N.D[i] = (float)(gauss(r) * 0.01);
   }
+  if (ARG.count("init")) { float* c = newFloats(NW); memcpy(c, P, NW * 4); POOL.push_back(c); }
   EMA = newFloats(NW); memcpy(EMA, P, NW * 4); AM = newFloats(NW); AV = newFloats(NW);
   std::vector<float*> GR(T); for (auto& g : GR) g = newFloats(NW);
   std::vector<std::vector<Sample>> S(T); std::vector<std::array<double, 3>> LS(T); std::vector<std::array<double, 4>> ER(T);

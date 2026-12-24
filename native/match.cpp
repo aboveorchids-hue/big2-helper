@@ -48,7 +48,7 @@ struct Ctx { List L; std::unique_ptr<Search> S{new Search}; std::vector<PassRec>
 static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info) {
   Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3);
   S.g = g; S.me = 0; S.nh = 0;
-  S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.stop = (int)h.num("stop", 0); S.o.habit = h.num("habit", 0); S.o.hslip = h.num("hslip", 0.2); S.o.away = h.num("away", 0.05); S.o.ev = h.num("win", 0) > 0 ? 0 : 1; S.o.bonus = h.num("bonus", 0); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
+  S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.stop = (int)h.num("stop", 0); S.o.habit = h.num("habit", 0); S.o.hslip = h.num("hslip", 0.2); S.o.hplay = h.num("hplay", 0); S.o.away = h.num("away", 0.05); S.o.ev = h.num("win", 0) > 0 ? 0 : 1; S.o.bonus = h.num("bonus", 0); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
   int count[4]; for (int q = 0; q < 4; q++) count[q] = cnt(g, q);
   searchPrep(S, g.hand[0], count, c.ev.data(), (int)c.ev.size(), g.swap, g.last, g.lastP, g.passed, g.first, g.played);
   if (getenv("CHECK")) {   // what the search makes of the plays seen, against the game as it was
