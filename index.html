@@ -144,7 +144,7 @@ textarea { width: 100%; min-height: 140px; margin-top: 10px; font-family: var(--
       <fieldset id="advSwap">
         <legend>換牌建議</legend>
         <div class="nums"></div>
-        <p class="note">378 種換法（0～3 張）先全部各打幾局，最好的 40 種再繼續比到分出高下。也用上面「同時用幾個執行緒」一起算。</p>
+        <p class="note">378 種換法（0～3 張）先全部各打幾局，最好的 62 種再繼續比到分出高下。也用上面「同時用幾個執行緒」一起算。</p>
         <p class="note err" role="alert"></p>
         <button class="btn small" type="button" data-reset>恢復預設</button>
       </fieldset>
@@ -166,18 +166,18 @@ textarea { width: 100%; min-height: 140px; margin-top: 10px; font-family: var(--
     </details>
   </section>
 </main>
-<script src="models.js?v=b38"></script>
-<script src="read.js?v=b38"></script>
-<script src="engine.js?v=b38"></script>
-<script src="state.js?v=b38"></script>
-<script src="live.js?v=b38"></script>
-<script src="swap.js?v=b38"></script>
-<script src="nn.js?v=b38"></script>
-<script src="pool.js?v=b38"></script>
+<script src="models.js?v=b39"></script>
+<script src="read.js?v=b39"></script>
+<script src="engine.js?v=b39"></script>
+<script src="state.js?v=b39"></script>
+<script src="live.js?v=b39"></script>
+<script src="swap.js?v=b39"></script>
+<script src="nn.js?v=b39"></script>
+<script src="pool.js?v=b39"></script>
 <script>
 "use strict";
 (function () {
-const VERSION = "b38";
+const VERSION = "b39";
 const B = window.Big2, ST = window.B2State;
 const $ = (id) => document.getElementById(id);
 const t0 = performance.now(), lines = [];

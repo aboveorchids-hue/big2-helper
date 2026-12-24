@@ -28,7 +28,7 @@
   const hi = (s) => { let x = 0; for (let r = 8; r < 13; r++) x |= s[r] << (4 * (r - 8)); return x; };
   const setOf = (ids) => { const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; for (const c of ids || []) s[c >> 2] |= 1 << (c & 3); return s; };
 
-  const SEARCH = { temp: 2, slip: 0.15, beta: 1, habit: 0.5, hslip: 0.2, fit: 0.2, recall: 0.85, near: 0.08, chains: 8, burn: 60, thin: 8, gap: 25, stop: 0, ev: true, bonus: 0 };
+  const SEARCH = { temp: 2, slip: 0.15, beta: 1, habit: 0.5, hslip: 0.2, fit: 0.2, recall: 0.85, near: 0.08, chains: 8, burn: 300, thin: 32, gap: 25, stop: 0, ev: true, bonus: 0 };
   // the position the following calls are about: { my: your cards (ids), counts: cards each seat has (0 you, 1 next to play,
   // 2, 3), swap: a swap game, last: the play to beat { type, key, set } or null when you lead, lastP: whose, passed: seats out
   // of this round, first: the opening play, played: cards known to be gone (ids), events: [{ s: seat, c: cards (ids; none:

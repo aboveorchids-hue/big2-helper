@@ -180,7 +180,7 @@
       const K = order.slice(0, Math.max(2, pol.maxCand || 8));
       if (pol.keep && !K.some((i) => pol.keep(C[i]))) { const i = order.find((j) => pol.keep(C[j])); if (i != null) K.push(i); }
       const D = K.map((i) => C[i]), pos = `play${++posNo}`;
-      const r = D.length > 1 ? await race(my, D.length, K.map((i) => worth[i]), pol.prior == null ? 60 : pol.prior, pol.adapt, aim, () => false,
+      const r = D.length > 1 ? await race(my, D.length, K.map((i) => worth[i]), pol.prior == null ? 30 : pol.prior, pol.adapt, aim, () => false,
         (w, i, count, alive) => ask(w, { kind: "nn", pos, P, mem, C: D, seed: (seed + i * 104729) >>> 0, opt, count, alive }), true, EPS) : { best: 0, alive: [true], wins: [Q[K[0]].win], n: [1], pts: [Q[K[0]].pts] };
       if (!r) return null;
       return { card: D[r.best], stats: D.map((c, i) => ({ card: c, wins: r.wins[i], pts: r.pts[i], n: r.n[i], out: !r.alive[i], net: Q[K[i]] })), pref: C[order[0]], ms: Date.now() - t0, deals: Math.max(...r.n), threads: workers.length, nn: true };
