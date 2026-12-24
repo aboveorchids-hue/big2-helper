@@ -294,11 +294,14 @@ static bool toChoice(Search& S, Game& x, int& at) {
   }
   return false;
 }
-// a game played on from x: your points at the end (or the network's value of your best play where it stops)
-static double playOutNet(Search& S, Game& x) {
-  if (S.o.stop > 0) for (int mine = 0, at; toChoice(S, x, at); applyMove(x, S.w.C[at])) if (++mine >= S.o.stop) return S.w.out[2 * at];
-  for (int k = 0; k < 400 && x.winner < 0; k++) if (x.cur == S.me) applyMove(x, netMove(S.N, x, S.me, S.w, S.r, 0, S.o.ev, S.o.bonus, about(S))); else otherPlays(S, x, x.cur);
-  return pointsFor(x, S.me);
+// a game played on from x: your points at the end (or the network's value of your best play where it stops). z: what the
+// network says at each of your next NZ choices on the way (your points where the game ends before)
+#define NZ 3
+static double playOutNet(Search& S, Game& x, float* z = 0) {
+  int mine = 0;
+  for (int at; mine < 100 && toChoice(S, x, at); applyMove(x, S.w.C[at])) { const float v = S.w.out[2 * at]; if (z && mine < NZ) z[mine] = v; if (++mine == S.o.stop) return v; }
+  const double v = pointsFor(x, S.me); if (z) for (; mine < NZ; mine++) z[mine] = (float)v;
+  return v;
 }
 // a swap game's hands after the swap: what the network says when it comes to your first choice, in points and (win) how likely
 // you go out first. A sixth of the work of playing the game to its end, and far less of it luck.
