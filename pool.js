@@ -164,7 +164,8 @@
         .then((all) => { if (t !== table) return null; const m = { 1: [], 2: [], 3: [] }; for (const x of all) for (const q of [1, 2, 3]) m[q].push(...x[q]); for (const q of [1, 2, 3]) m[q] = m[q].slice(0, 64); mem = m; return m; });
       return learning;
     }
-    const loadNN = () => Promise.all(workers.map((w) => ask(w, { kind: "nnLoad" }))).then((r) => { nn = r[0]; return nn; });
+    // (files: what nn.js files gives; every thread gets its own copy)
+    const loadNN = (files) => files.then(([wasm, net]) => Promise.all(workers.map((w) => ask(w, { kind: "nnLoad", wasm, net })))).then((r) => { nn = r[0]; return nn; });
     const dropNN = () => { nn = false; };   // (something went wrong with it: the hand-written players from now on)
     // the play advice: P the position (nn.js), C every play there is, in every choice of suits (up to 500); pol: ev, winBonus, adapt { z, min, max, budget },
     // maxCand (plays simulated: the network's first choices), keep(c): the best of these is always among them

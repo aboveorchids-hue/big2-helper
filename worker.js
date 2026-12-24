@@ -7,7 +7,7 @@ importScripts("engine.js" + self.location.search, "swap.js" + self.location.sear
 const NN = self.B2NN;
 let at = null;   // the position (or hand to swap from) the network is set to: its number
 const did = {
-  nnLoad: () => NN.load(self.location.search),
+  nnLoad: (d) => NN.make(d.wasm, d.net),
   // d.P the position, d.C the plays; d.pos its number: the next requests about it need not say it again
   nnPlays: (d) => { NN.remember(d.mem); NN.position(d.P, d.seed, d.opt); at = null; return NN.plays(d.C); },
   nn: (d) => { if (at !== d.pos) { NN.remember(d.mem); NN.position(d.P, d.seed, d.opt); NN.plays(d.C); at = d.pos; } return NN.run(Math.min(d.count, NN.maxDeals), d.alive); },

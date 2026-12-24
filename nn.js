@@ -4,7 +4,7 @@
 // when there are none.
 (function (root) {
   "use strict";
-  let E = null, loading = null, A = null;   // the WebAssembly functions; the load under way; where its numbers go in and out
+  let E = null, A = null;   // the WebAssembly functions; where its numbers go in and out
 
   // half-precision numbers (net.bin) to ordinary ones
   function halves(u16, out) {
@@ -24,14 +24,10 @@
     E = e; A = { io: e.io(), vals: e.vals(), max: e.maxDeals(), size: [w1, w2, w3] };
     return A.size;
   }
-  // loads both files (q: the ?v=... they are asked for with); a second call waits for the first
-  function load(q) {
-    if (!loading) {
-      const get = (f) => fetch(f + (q || "")).then((r) => { if (!r.ok) throw new Error(`${f}：${r.status}`); return r.arrayBuffer(); });
-      loading = Promise.all([get("big2.wasm"), get("net.bin")]).then(([w, n]) => make(w, n));
-      loading.catch(() => { loading = null; });
-    }
-    return loading;
+  // both files (q: the ?v=... they are asked for with), for make here or on other threads
+  function files(q) {
+    const get = (f) => fetch(f + (q || "")).then((r) => { if (!r.ok) throw new Error(`${f}：${r.status}`); return r.arrayBuffer(); });
+    return Promise.all([get("big2.wasm"), get("net.bin")]);
   }
 
   const io = () => new Int32Array(E.memory.buffer, A.io, 16384);
@@ -100,7 +96,7 @@
   }
   const swaps = (count, alive) => go(E.swaps, count, alive);
 
-  const api = { load, make, position, plays, run, swapSet, swaps, remember, learn, seen, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
+  const api = { files, make, position, plays, run, swapSet, swaps, remember, learn, seen, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.B2NN = api;
 })(typeof self !== "undefined" ? self : this);

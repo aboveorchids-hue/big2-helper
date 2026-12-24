@@ -10,7 +10,7 @@ async function make(dir, n) {
   // worker.js as it is, in a small world of its own that has the engine, the swaps and the loaded network
   class Here {
     constructor() {
-      const me = this, self = { Big2: B, B2Swap: SW, B2NN: Object.create(NN, { load: { value: async () => ["ok"] } }), location: { search: "" }, postMessage: (m) => me.onmessage && me.onmessage({ data: m }) };
+      const me = this, self = { Big2: B, B2Swap: SW, B2NN: Object.create(NN, { make: { value: async () => ["ok"] } }), location: { search: "" }, postMessage: (m) => me.onmessage && me.onmessage({ data: m }) };
       vm.runInNewContext(fs.readFileSync(path.join(ROOT, "worker.js"), "utf8"), { self, importScripts: () => {}, String, Math });
       me.self = self;
     }
@@ -19,6 +19,6 @@ async function make(dir, n) {
   }
   const root = { Worker: Here, Big2: B, B2Swap: SW, Date, Promise, Math, Map, Object, Array, Error, Float32Array, setTimeout };
   root.self = root; vm.runInNewContext(fs.readFileSync(path.join(ROOT, "pool.js"), "utf8"), root);
-  const pool = root.B2Pool.create(n || 1, "worker.js"); await pool.loadNN(); return pool;
+  const pool = root.B2Pool.create(n || 1, "worker.js"); await pool.loadNN(Promise.resolve([null, null])); return pool;
 }
 module.exports = { make };

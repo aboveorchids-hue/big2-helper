@@ -171,6 +171,7 @@ textarea { width: 100%; min-height: 140px; margin-top: 10px; font-family: var(--
 <script src="state.js?v=b37"></script>
 <script src="live.js?v=b37"></script>
 <script src="swap.js?v=b37"></script>
+<script src="nn.js?v=b37"></script>
 <script src="pool.js?v=b37"></script>
 <script>
 "use strict";
@@ -355,7 +356,7 @@ function makePool() {
   if (pool) {
     const p = pool, t0 = performance.now();
     p.remember(tableMem);
-    poolReady = p.loadNN().then((w) => log(`AI 載入完成（網路 ${w.join("-")}，${Math.round(performance.now() - t0)}ms）`)).catch((e) => { if (p === pool) log(`AI 載不進來，改用手寫玩家的模擬：${(e && e.message) || e}`); }).then(() => { if (p === pool) poolReady = null; });
+    poolReady = p.loadNN(B2NN.files(`?v=${VERSION}`)).then((w) => log(`AI 載入完成（網路 ${w.join("-")}，${Math.round(performance.now() - t0)}ms）`)).catch((e) => { if (p === pool) log(`AI 載不進來，改用手寫玩家的模擬：${(e && e.message) || e}`); }).then(() => { if (p === pool) poolReady = null; });
   }
 }
 // what went wrong with the threads: first back to the hand-written players on them, then to the page itself; false when
