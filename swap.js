@@ -159,7 +159,7 @@
     });
   }
 
-  const api = { advise, autoSwap, choices, afterSwap, sampleTable, shortList, runTables };
+  const api = { advise, autoSwap, choices, hashIds, afterSwap, sampleTable, shortList, runTables };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.B2Swap = api;
 })(typeof self !== "undefined" ? self : this);

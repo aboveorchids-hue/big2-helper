@@ -29,6 +29,15 @@ static Combo netMove(const Net& N, const Game& g, int p, Scratch& w, Rng& r, dou
   return w.C[b];
 }
 
+// m with the suits the network likes best
+static Combo bestSuits(const Net& N, const Game& g, int p, const Combo& m, float* val = 0) {
+  Combo V[MAXV]; float o[2 * MAXV]; const int n = suitChoices(g, p, m, V);
+  if (n < 2) return m;
+  netPlays(N, g, p, V, n, o); int b = 0; for (int i = 1; i < n; i++) if (o[2 * i] > o[2 * b]) b = i;
+  if (val) *val = o[2 * b];
+  return V[b];
+}
+
 struct SearchOpt {
   double temp = 2.0;      // how much worse (points) a play may look and still be likely, when reading the others' plays
   double slip = 0.15;     // the chance of a play for no reason the network can see

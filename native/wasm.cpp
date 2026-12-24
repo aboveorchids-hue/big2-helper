@@ -53,6 +53,12 @@ EXPORT(position) int position(int seed, double temp, double slip, double beta, d
   searchInit(*S, (u32)seed);
   return S->nh;
 }
+// what it made of the record (for tests): io = [choices of the others it can conclude from, then for each seat: cards it
+// played (2), ranks played as singles, as pairs, five-card plays, the lowest single, pair, straight, full house passed on]
+EXPORT(seen) void seen() {
+  const Game& g = S->g; g_io[0] = S->nh; int a = 1;
+  for (int q = 0; q < 4; q++) { putSet(a, g.by[q]); g_io[a + 2] = g.singles[q]; g_io[a + 3] = g.pairs[q]; g_io[a + 4] = g.fives[q]; g_io[a + 5] = g.pSingle[q]; g_io[a + 6] = g.pPair[q]; g_io[a + 7] = g.pStraight[q]; g_io[a + 8] = g.pFull[q]; a += 9; }
+}
 // the plays to compare: io = n, then each: type, key, cards (2). Out: io = each one's value to the network (points x 1000,
 // chance of going out first x 1e6)
 EXPORT(plays) int plays() {

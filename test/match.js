@@ -3,7 +3,8 @@
 // compared on exactly the same cards. Points as the game scores them (with the house's 15 %).
 // Run: node test/match.js <deals> <opponents> <strategy> [strategy ...]
 //   opponents: smart | s | mix | noisy | greedy | pimc (see oppPolicy below)
-//   strategy:  smart | s | pimc, with options after a colon (see heroMove below), e.g. pimc:deals=600,cand=8
+//   strategy:  ai, the page's advice (the network's search, through pool.js as on the page; ai:max=600,ms=6000,close=0,
+//              dir=<folder with big2.wasm and net.bin>) | smart | s | pimc, with options after a colon (see heroMove below), e.g. pimc:deals=600,cand=8
 //              s:wf=<weights.json> plays the weighted-feature player with other weights; swap=none|auto|advice in swap
 //              games; any other name is played by the advice function in --adv=<file> (its `advise`, given the options)
 // Env: SEED (first deal), JOBS (processes, default the number of cores), SWAP=1 (each deal starts with a swap)
@@ -77,8 +78,24 @@ function parseHero(spec) {
   return o;
 }
 let ADV = null;   // an alternative advice function (to compare a changed engine), set by --adv=<file>
+const POOLS = new Map();   // the network, loaded once for each folder
+async function aiMove(g, h, seed, info) {
+  const L = B.genLegal(g, 0); if (!L.length) return B.PASS();
+  const outs = L.filter((c) => B.isEmpty(B.minus(g.hand[0], c.set)));
+  if (outs.length) return outs.reduce((a, b) => (B.winnerMult(b) > B.winnerMult(a) ? b : a));
+  if (L.length === 1 && g.last.type === B.T_PASS) return L[0];
+  const dir = h.dir || ""; if (!POOLS.has(dir)) POOLS.set(dir, await require("./nnpool.js").make(dir || null, 1));
+  const C = (L.length > 400 ? B.candidates(g, 0, L) : L).concat(g.last.type !== B.T_PASS ? [B.PASS()] : []); if (C.length === 1) return C[0];
+  const P = { my: B.toIds(g.hand[0]), counts: g.hand.map(B.count), swap: !!g.swap, last: g.last.type === B.T_PASS ? null : g.last, lastP: g.lastP, passed: [1, 2, 3].filter((q) => g.passed >> q & 1), first: g.first, played: B.toIds(g.played),
+    events: g.log.map((e) => ({ s: e.p, c: B.toIds(e.m.set), n: B.count(e.m.set) })) };
+  const close = h.close || 0, H = g.hand[0], keep = close > 0 ? (c) => c.type === B.T_PASS || B.keepPlays(H, [c], false).length > 0 : null;
+  const r = await POOLS.get(dir).runNN(P, C, { seed, ev: h.aim !== "win", winBonus: h.bonus || 0, adapt: { z: h.z || 2.5, min: h.min || 300, max: h.max || 20000, budget: h.ms || 6000 }, maxCand: h.cand || 8, keep });
+  info.deals += r.deals; info.dec++;
+  return close > 0 ? B.preferKeep(H, r.stats, r.card, close) : r.card;
+}
 function heroMove(g, h, seed, info) {
   const p = 0;
+  if (h.name === "ai") return aiMove(g, h, seed, info);
   if (h.name === "smart") return B.choose(g, p, { type: B.P_SMART });
   if (h.name === "s") return B.choose(g, p, { type: B.P_S, w: h.wf ? require(h.wf) : M.W });
   const L = B.genLegal(g, p);
@@ -108,7 +125,7 @@ function heroMove(g, h, seed, info) {
 }
 
 // one game: the deal's hands rotated so you get hand `rot`; returns { pts, win, left, info }
-function playGame(dealSeed, rot, hero, oppKind, swapPlan) {
+async function playGame(dealSeed, rot, hero, oppKind, swapPlan) {
   let hands = dealHands(dealSeed);
   hands = [0, 1, 2, 3].map((q) => hands[(q + rot) & 3]);
   const pols = [null, 1, 2, 3].map((q) => (q ? oppPolicy(oppKind, q, dealSeed * 4 + rot) : null));
@@ -117,11 +134,11 @@ function playGame(dealSeed, rot, hero, oppKind, swapPlan) {
   const info = { deals: 0, dec: 0 };
   // what everyone did, for advice functions (--adv) that read the others' plays: who, what, the play it was on, how many
   // cards they had, and whether the rule of playing your top single held them (the next one to play had one card)
-  g.log = [];
+  g.log = []; g.swap = !!swapPlan;
   let k = 0;
   while (g.winner < 0 && k++ < 400) {
     const p = g.cur;
-    const m = p === 0 ? heroMove(g, hero, (dealSeed * 131 + rot * 17 + k * 7) >>> 0, info) : oppMove(g, p, pols[p]);
+    const m = p === 0 ? await heroMove(g, hero, (dealSeed * 131 + rot * 17 + k * 7) >>> 0, info) : oppMove(g, p, pols[p]);
     g.log.push({ p, m, last: g.last, n: B.count(g.hand[p]), top: B.dingDa(g, p) });
     B.applyMove(g, m);
   }
@@ -129,14 +146,14 @@ function playGame(dealSeed, rot, hero, oppKind, swapPlan) {
 }
 
 // ---- workers ----
-function runRange(job) {
+async function runRange(job) {
   if (job.adv) ADV = require(path.resolve(job.adv)).advise;
   const heroes = job.heroes.map(parseHero), out = heroes.map(() => []);
   let swapPlans = null;
   if (job.swap) swapPlans = heroes.map((h) => makeSwapPlan(h));
   for (let d = job.from; d < job.to; d++) {
     const seed = (job.seed + d * 2654435761) >>> 0;
-    for (let rot = 0; rot < 4; rot++) heroes.forEach((h, i) => { const r = playGame(seed, rot, h, job.opp, swapPlans && swapPlans[i]); out[i].push([r.pts, r.win, r.info.deals, r.info.dec]); });
+    for (let rot = 0; rot < 4; rot++) for (let i = 0; i < heroes.length; i++) { const r = await playGame(seed, rot, heroes[i], job.opp, swapPlans && swapPlans[i]); out[i].push([r.pts, r.win, r.info.deals, r.info.dec]); }
   }
   return out;
 }
@@ -157,7 +174,7 @@ function makeSwapPlan(h) {
 if (require.main !== module) {
   // (used as a module)
 } else if (process.argv[2] === "--worker") {
-  process.on("message", (job) => { process.send(runRange(job)); process.exit(0); });
+  process.on("message", (job) => { runRange(job).then((r) => process.send(r, () => process.exit(0))); });
 } else {
   const args = process.argv.slice(2).filter((a) => !a.startsWith("--"));
   const adv = (process.argv.find((a) => a.startsWith("--adv=")) || "").slice(6) || null;

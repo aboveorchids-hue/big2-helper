@@ -87,12 +87,27 @@ static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& in
   double sh = 0; int na = 0; for (int i = 0; i < m; i++) if (alive[i]) { sh += sum[i] / d - Q[i]; na++; } sh /= na;
   int b = -1; double bv = 0; for (int i = 0; i < m; i++) if (alive[i]) { const double v = (sum[i] + prior * (Q[i] + sh)) / (d + prior); if (b < 0 || v > bv) { b = i; bv = v; } }
   info.deals += d; info.dec++;
+  // close=N: a play that splits something up only when nothing that keeps the hand whole is within N points (the page's
+  // 差幾分內選不拆組合的)
+  const double close = h.num("close", 0);
+  if (close > 0) { std::vector<Stat> st; for (int i = 0; i < m; i++) if (!V[i].empty()) st.push_back({P[i], 0, (int)V[i].size(), sum[i] / V[i].size(), !alive[i]}); return preferKeep(g.hand[0], st, P[b], close); }
   return P[b];
 }
 static Combo heroMove(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info) {
   if (h.name == "smart") return playSmart(g, 0, c.L);
   if (h.name == "s") return playS(g, 0, c.L);
-  if (h.name == "nn") { Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3); Rng r(1); return netMove(S.N, g, 0, S.w, r, 0); }
+  if (h.name == "nn" && h.o.count("close")) {
+    Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3); Combo C[MAXC]; float out[2 * MAXC]; int n = fastCands(g, 0, C); Combo ob;
+    if (obviousC(g, 0, C, n, ob)) return ob; if (g.last.type != T_PASS) C[n++] = PASS(); if (n == 1) return C[0]; netPlays(S.N, g, 0, C, n, out);
+    std::vector<Stat> st; int b = 0; for (int i = 0; i < n; i++) { st.push_back({C[i], 0, 1, out[2 * i], false}); if (out[2 * i] > out[2 * b]) b = i; }
+    return preferKeep(g.hand[0], st, C[b], h.num("close", 0));
+  }
+  if (h.name == "nn" && h.o.count("ext")) {   // ext=1: every choice of suits, not only the one leaving the highest cards
+    Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3); static thread_local Combo C[MAXL + 1]; static thread_local float out[2 * MAXL + 2]; genLegal(g, 0, c.L); Combo ob;
+    if (obvious(g, 0, c.L, ob)) return ob; int n = c.L.n; for (int i = 0; i < n; i++) C[i] = c.L.a[i]; if (g.last.type != T_PASS) C[n++] = PASS(); if (n == 1) return C[0]; netPlays(S.N, g, 0, C, n, out);
+    int b = 0; for (int i = 1; i < n; i++) if (out[2 * i] > out[2 * b]) b = i; return C[b];
+  }
+  if (h.name == "nn") { Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3); Rng r(1); const Combo m = netMove(S.N, g, 0, S.w, r, 0); return h.o.count("suits") ? bestSuits(S.N, g, 0, m) : m; }
   if (h.name == "search") return searchPick(h, g, c, seed, info);
   // b37: the page's advice before the network (神幣優先, its settings; max: the most deals, 3000 there)
   genLegal(g, 0, c.L); List& L = c.L;

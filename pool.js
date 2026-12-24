@@ -5,7 +5,10 @@
 // plays are dropped and the time limit looked at about that often.
 (function (root) {
   "use strict";
-  const ROUND_MS = 150, EPS = 0.3;
+  const ROUND_MS = 150, EPS = 0.3, SWAP_KEEP = 40;
+
+  // what kind of play: its type and how many of each rank
+  const kindOf = (c) => c.type + ":" + c.set.map((m) => (m & 1) + (m >> 1 & 1) + (m >> 2 & 1) + (m >> 3)).join("");
 
   function create(n, url) {
     const workers = [];
@@ -153,13 +156,15 @@
     let nn = false, posNo = 0;
     const loadNN = () => Promise.all(workers.map((w) => ask(w, { kind: "nnLoad" }))).then((r) => { nn = r[0]; return nn; });
     const dropNN = () => { nn = false; };   // (something went wrong with it: the hand-written players from now on)
-    // the play advice: P the position (nn.js), C every play there is; pol: ev, winBonus, adapt { z, min, max, budget },
+    // the play advice: P the position (nn.js), C every play there is, in every choice of suits (up to 500); pol: ev, winBonus, adapt { z, min, max, budget },
     // maxCand (plays simulated: the network's first choices), keep(c): the best of these is always among them
     async function runNN(P, C, pol) {
       const my = ++gen, t0 = Date.now(), seed = pol.seed >>> 0, aim = { ev: pol.ev !== false, bonus: pol.ev !== false ? pol.winBonus || 0 : 0 }, opt = Object.assign({ ev: aim.ev, bonus: aim.bonus }, pol.search);
       const Q = await ask(workers[0], { kind: "nnPlays", P, C, seed, opt });
       if (my !== gen) return null;
-      const worth = Q.map((q) => (aim.ev ? q.pts + aim.bonus * q.win : q.win)), order = C.map((c, i) => i).sort((a, b) => worth[b] - worth[a]);
+      const worth = Q.map((q) => (aim.ev ? q.pts + aim.bonus * q.win : q.win)), kinds = new Set();
+      // (of plays that differ only in suits, the one the network likes best)
+      const order = C.map((c, i) => i).sort((a, b) => worth[b] - worth[a]).filter((i) => { const k = kindOf(C[i]); return !kinds.has(k) && kinds.add(k); });
       const K = order.slice(0, Math.max(2, pol.maxCand || 8));
       if (pol.keep && !K.some((i) => pol.keep(C[i]))) { const i = order.find((j) => pol.keep(C[j])); if (i != null) K.push(i); }
       const D = K.map((i) => C[i]), pos = `play${++posNo}`;
@@ -168,13 +173,30 @@
       if (!r) return null;
       return { card: D[r.best], stats: D.map((c, i) => ({ card: c, wins: r.wins[i], pts: r.pts[i], n: r.n[i], out: !r.alive[i], net: Q[K[i]] })), pref: C[order[0]], ms: Date.now() - t0, deals: Math.max(...r.n), threads: workers.length, nn: true };
     }
-    // the swap advice (as runSwap returns it)
+    // the swap advice (as runSwap returns it): every one of the 378 ways of swapping played out on the same few tables
+    // first (more of them while there is time), then the best SWAP_KEEP and not swapping raced to the end
     async function runSwapNN(myIds, opts) {
-      const my = ++gen, t0 = Date.now(), sl = root.B2Swap.shortList(myIds, opts);
-      if (!sl) return null;
-      const G = sl.gaves, pos = `swap${++posNo}`, aim = { ev: opts.aim !== "win", bonus: 0 };
-      const r = await race(my, G.length, null, 0, Object.assign({}, opts.adapt, { budget: opts.budget }), aim, (i) => !G[i].length,
-        (w, i, count, alive) => ask(w, { kind: "nnSwap", pos, my: sl.my, gaves: G, seed: (sl.seed + i * 104729) >>> 0, opt: aim, count, alive }));
+      const mine = ++gen, t0 = Date.now(), S = root.B2Swap, my = myIds.slice().sort((a, b) => a - b);
+      if (my.length !== 13) return null;
+      const aim = { ev: opts.aim !== "win", bonus: 0 }, budget = opts.budget || 6000, base = opts.seed != null ? opts.seed >>> 0 : S.hashIds(my);
+      const all = S.choices(my, 3).map((gave) => ({ gave, sum: 0, n: 0 })), parts = [];
+      for (let i = 0; i < all.length; i += 63) parts.push(all.slice(i, i + 63));
+      for (let pass = 0; pass < 6; pass++) {
+        const t1 = Date.now(), jobs = parts.slice(), id = ++posNo;
+        await Promise.all(workers.map(async (w) => {
+          for (let p; (p = jobs.pop()) && mine === gen; ) {
+            // (the same seed for every part: the same tables for every way of swapping)
+            const r = await ask(w, { kind: "nnSwap", pos: `first${id}-${p[0].gave.join()}`, my, gaves: p.map((x) => x.gave), seed: (base + pass * 7919) >>> 0, opt: aim, count: 16, alive: p.map(() => true) });
+            p.forEach((x, i) => { for (const v of r.vals[i]) x.sum += aim.ev ? v : v > 0 ? 1 : 0; x.n += r.n; });
+          }
+        }));
+        if (mine !== gen) return null;
+        if (Date.now() - t0 + (Date.now() - t1) > budget * 0.3) break;
+      }
+      const none = all.find((x) => !x.gave.length), top = all.filter((x) => x !== none).sort((a, b) => b.sum / b.n - a.sum / a.n).slice(0, SWAP_KEEP);
+      const G = [none].concat(top).map((x) => x.gave), pos = `swap${++posNo}`;
+      const r = await race(mine, G.length, null, 0, Object.assign({}, opts.adapt, { budget: Math.max(500, budget - (Date.now() - t0)) }), aim, (i) => !G[i].length,
+        (w, i, count, alive) => ask(w, { kind: "nnSwap", pos, my, gaves: G, seed: (base + 1000003 + i * 104729) >>> 0, opt: aim, count, alive }));
       if (!r) return null;
       const res = G.map((gave, i) => ({ gave, pts: r.pts[i], wins: r.wins[i], n: r.n[i], out: !r.alive[i] })), v = (x) => (aim.ev ? x.pts : x.wins / Math.max(1, x.n));
       res.sort((a, b) => b.n - a.n || v(b) - v(a) || a.gave.length - b.gave.length);

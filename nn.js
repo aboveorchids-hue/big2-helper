@@ -57,6 +57,8 @@
     E.aim(o.ev ? 1 : 0, o.bonus);
     return E.position(seed | 0, o.temp, o.slip, o.beta, o.habit, o.hslip, o.chains, o.burn, o.thin, o.stop);
   }
+  // (for tests) what it made of the record: { nh, seats: [{ by: [lo, hi], singles, pairs, fives, pass: [single, pair, straight, full] }] }
+  function seen() { E.seen(); const y = io(); return { nh: y[0], seats: [0, 1, 2, 3].map((q) => { const a = 1 + 9 * q; return { by: [y[a], y[a + 1]], singles: y[a + 2], pairs: y[a + 3], fives: y[a + 4], pass: [...y.slice(a + 5, a + 9)] }; }) }; }
   // the plays to compare (as engine.js makes them); returns what the network thinks of each at once: { pts, win }
   function plays(C) {
     const x = io(); x[0] = C.length;
@@ -84,7 +86,7 @@
   }
   const swaps = (count, alive) => go(E.swaps, count, alive);
 
-  const api = { load, make, position, plays, run, swapSet, swaps, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
+  const api = { load, make, position, plays, run, swapSet, swaps, seen, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.B2NN = api;
 })(typeof self !== "undefined" ? self : this);

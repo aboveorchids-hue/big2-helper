@@ -3,9 +3,10 @@
 // habits (players.h, O_STYLE), so it learns to do well against many ways of playing, not one. Half the games start with
 // a swap. On every core; run for hours:
 //   train out=<folder> hours=8 [w1=512 w2=64 w3=64] [init=net.bin] [lr=1e-3] [lr1=5e-5] [lambda=1] [temp=0.7] [self=0.45]
+//     [branch=0.2: how often one of the network's choices is tried every way, for each of its seats]
 #define B2_TLS thread_local
 #include "players.h"
-#include "net.h"
+#include "search.h"
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -54,47 +55,80 @@ static int netPick(const Net& N, const Game& g, int p, Work& w, int n, Rng& r, d
   if (q) *q = w.out[2 * b] / PT;
   return pick;
 }
+// play m in the suits the network likes best (or, some of the time, one of those it likes nearly as much)
+static double SUITS;
+static Combo withSuits(const Net& N, const Game& g, int p, const Combo& m, Rng& r, double temp) {
+  if (SUITS <= 0) return m;
+  Combo V[MAXV]; float o[2 * MAXV]; const int n = suitChoices(g, p, m, V); if (n < 2) return m;
+  netPlays(N, g, p, V, n, o); int b = 0; for (int i = 1; i < n; i++) if (o[2 * i] > o[2 * b]) b = i;
+  if (temp <= 0) return V[b];
+  double t = 0, e[MAXV]; for (int i = 0; i < n; i++) t += e[i] = std::exp((o[2 * i] - o[2 * b]) / temp);
+  double x = r.uni() * t; for (int i = 0; i < n; i++) { x -= e[i]; if (x <= 0) return V[i]; }
+  return V[b];
+}
 static void fillFeats(const Game& g, int p, const Combo& m, Sample& s) {
   int n = stateFeats(g, p, s.f); n += handFeats(g.hand[p] & ~m.set, s.f + n); n += playFeats(g, p, m, s.f + n); s.n = (u16)n;
 }
 static void randomSwap(u64* h, Rng& r) { u64 gave[4]; for (int q = 0; q < 4; q++) gave[q] = othersSwap(h[q], r); swapCards(h, gave, r); }
 
+// one game under way: who sits where (0 the network, 1 an earlier version, 2 a hand-written player) and what the
+// network's seats have done in it
+struct Play { Game g; int seat[4]; Net old[4]; Opp opp[4]; std::vector<Sample> S[4]; std::vector<float> Q[4]; };
+static double BRANCH; static int BMAX;
+static void finish(Play& P, std::vector<Sample>& out) {
+  for (int q = 0; q < 4; q++) if (!P.S[q].empty()) {
+    double y = pointsFor(P.g, q) / PT; const float win = P.g.winner == q ? 1.f : 0.f;
+    for (int i = (int)P.S[q].size() - 1; i >= 0; i--) { P.S[q][i].y = (float)y; P.S[q][i].w = win; y = LAMBDA * y + (1 - LAMBDA) * P.Q[q][i]; out.push_back(P.S[q][i]); }
+  }
+}
+// plays P on to its end. branch: now and then, at one of the network's choices, the other plays it could make are tried
+// too, each played to the end from the very same position (so what luck there was is the same for all of them)
+static void playOn(const Net& N, Play& P, Rng& r, Work& w, std::vector<Sample>& out, double branch) {
+  Game& g = P.g;
+  for (int k = 0; k < 400 && g.winner < 0; k++) {
+    const int p = g.cur;
+    if (P.seat[p] == 2) { applyMove(g, oppMove(g, p, P.opp[p], w.L)); continue; }
+    const int n = fastCands(g, p, w.C); Combo o;
+    if (obviousC(g, p, w.C, n, o)) { applyMove(g, o); continue; }
+    if (P.seat[p] == 1) { const int i = netPick(P.old[p], g, p, w, n, r, 0, nullptr); const Combo m = withSuits(P.old[p], g, p, w.C[i], r, 0); applyMove(g, m); continue; }
+    if (!n) { applyMove(g, PASS()); continue; }
+    float q = 0; const int i = netPick(N, g, p, w, n, r, TEMP, &q); const int all = n + (g.last.type != T_PASS ? 1 : 0);
+    if (branch > 0 && all > 1 && r.uni() < branch) {
+      static thread_local Play B; Combo alt[16]; int na = 0; const double best = q * PT;
+      for (int j = 0; j < all && na < BMAX; j++) if (j != i && r.uni() < std::exp((w.out[2 * j] - best) / 6)) alt[na++] = w.C[j];
+      const Combo mine = w.C[i];
+      for (int j = 0; j < na; j++) {
+        alt[j] = withSuits(N, g, p, alt[j], r, 0.3);
+        B.g = g; for (int z = 0; z < 4; z++) { B.seat[z] = P.seat[z]; B.old[z] = P.old[z]; B.opp[z] = P.opp[z]; B.S[z].clear(); B.Q[z].clear(); }
+        B.S[p].emplace_back(); fillFeats(g, p, alt[j], B.S[p].back()); B.Q[p].push_back(q);
+        applyMove(B.g, alt[j]); playOn(N, B, r, w, out, 0); finish(B, out);
+      }
+      w.C[i] = mine;
+    }
+    const Combo m = withSuits(N, g, p, w.C[i], r, 0.3);
+    P.S[p].emplace_back(); fillFeats(g, p, m, P.S[p].back()); P.Q[p].push_back(q);
+    applyMove(g, m);
+  }
+}
 static void trainGame(const Net& N, Rng& r, Work& w, std::vector<Sample>& out) {
   u64 h[4]; dealHands(r.next(), h);
   const bool sw = r.uni() < SWAPP; if (sw) randomSwap(h, r);
   int cur = 0; for (int q = 0; q < 4; q++) if (h[q] & 1) cur = q;
-  Game g; newGame(g, h, cur, sw);
-  // who sits where: 0 the network, 1 an earlier version, 2 a hand-written player
-  int seat[4] = {0, 0, 0, 0}; Net old[4]; Opp opp[4];
-  const double u = r.uni();
+  static thread_local Play P; newGame(P.g, h, cur, sw);
+  for (int q = 0; q < 4; q++) { P.seat[q] = 0; P.S[q].clear(); P.Q[q].clear(); }
+  const double u = r.uni(); int own = 4;
   if (u >= SELF) {
     const int me = r.below(4);
     const bool bots = u >= SELF + (1 - SELF) * 0.35;
     for (int q = 0; q < 4; q++) {
       if (q == me || r.uni() < 0.2) continue;
       if (bots && r.uni() < 0.85) {
-        seat[q] = 2; const double v = r.uni();
-        opp[q] = makeOpp(v < 0.6 ? O_STYLE : v < 0.72 ? O_SMART : v < 0.84 ? O_S : v < 0.9 ? O_RULE : v < 0.95 ? O_GREEDY : O_AUTO, q, r.next());
-      } else if (!POOL.empty()) { seat[q] = 1; netBind(old[q], POOL[r.below((u32)POOL.size())], W1, W2, W3); }
+        P.seat[q] = 2; const double v = r.uni(); own--;
+        P.opp[q] = makeOpp(v < 0.6 ? O_STYLE : v < 0.72 ? O_SMART : v < 0.84 ? O_S : v < 0.9 ? O_RULE : v < 0.95 ? O_GREEDY : O_AUTO, q, r.next());
+      } else if (!POOL.empty()) { P.seat[q] = 1; own--; netBind(P.old[q], POOL[r.below((u32)POOL.size())], W1, W2, W3); }
     }
   }
-  static thread_local std::vector<Sample> S[4]; static thread_local std::vector<float> Q[4];
-  for (int q = 0; q < 4; q++) { S[q].clear(); Q[q].clear(); }
-  for (int k = 0; k < 400 && g.winner < 0; k++) {
-    const int p = g.cur;
-    if (seat[p] == 2) { applyMove(g, oppMove(g, p, opp[p], w.L)); continue; }
-    const int n = fastCands(g, p, w.C); Combo o;
-    if (obviousC(g, p, w.C, n, o)) { applyMove(g, o); continue; }
-    if (seat[p] == 1) { const int i = netPick(old[p], g, p, w, n, r, 0, nullptr); const Combo m = w.C[i]; applyMove(g, m); continue; }
-    if (!n) { applyMove(g, PASS()); continue; }
-    float q = 0; const int i = netPick(N, g, p, w, n, r, TEMP, &q); const Combo m = w.C[i];
-    S[p].emplace_back(); fillFeats(g, p, m, S[p].back()); Q[p].push_back(q);
-    applyMove(g, m);
-  }
-  for (int q = 0; q < 4; q++) if (!S[q].empty()) {
-    double y = pointsFor(g, q) / PT; const float win = g.winner == q ? 1.f : 0.f;
-    for (int i = (int)S[q].size() - 1; i >= 0; i--) { S[q][i].y = (float)y; S[q][i].w = win; y = LAMBDA * y + (1 - LAMBDA) * Q[q][i]; out.push_back(S[q][i]); }
-  }
+  playOn(N, P, r, w, out, BRANCH / own); finish(P, out);
 }
 
 // ---- learning ----
@@ -146,7 +180,7 @@ static void evalPart(const float* m, int kind, int from, int to, bool swap, doub
       for (int k = 0; k < 400 && g.winner < 0; k++) {
         const int p = g.cur;
         if (p) { applyMove(g, oppMove(g, p, o[p], w.L)); continue; }
-        const int n = fastCands(g, 0, w.C); Combo c; if (!obviousC(g, 0, w.C, n, c)) { const int i = netPick(N, g, 0, w, n, r, 0, nullptr); c = w.C[i]; }
+        const int n = fastCands(g, 0, w.C); Combo c; if (!obviousC(g, 0, w.C, n, c)) { const int i = netPick(N, g, 0, w, n, r, 0, nullptr); c = withSuits(N, g, 0, w.C[i], r, 0); }
         applyMove(g, c);
       }
       const double s = pointsFor(g, 0); res[0] += s; res[1] += s * s; res[2] += g.winner == 0; res[3] += 1;
@@ -159,7 +193,7 @@ int main(int argc, char** argv) {
   const std::string out = ARG.count("out") ? ARG["out"] : "."; const double hours = argN("hours", 1);
   const int T = (int)argN("threads", std::thread::hardware_concurrency()), PER = (int)argN("batch", 16384) / T;
   const double lr0 = argN("lr", 1e-3), lr1 = argN("lr1", 5e-5); const u32 seed0 = (u32)argN("seed", 1);
-  TEMP = argN("temp", 0.7); SELF = argN("self", 0.45); LAMBDA = argN("lambda", 1); SWAPP = argN("swap", 0.5);
+  TEMP = argN("temp", 0.7); SELF = argN("self", 0.45); LAMBDA = argN("lambda", 1); SWAPP = argN("swap", 0.5); BRANCH = argN("branch", 0); SUITS = argN("suits", 1); BMAX = (int)argN("bmax", 5);
   W1 = (int)argN("w1", 512); W2 = (int)argN("w2", 64); W3 = (int)argN("w3", 64);
   if (ARG.count("init")) { int w[3]; P = loadNet(ARG["init"].c_str(), w); W1 = w[0]; W2 = w[1]; W3 = w[2]; NW = netSize(W1, W2, W3); }
   else {

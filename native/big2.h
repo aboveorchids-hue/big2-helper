@@ -532,6 +532,40 @@ static inline int fastCands(const Game& g, int p, Combo* C) {
   if (isDragonHand(H) && (!first || (H & 1))) { int s0 = CTZ4[m[0]]; bool sm = true; for (int r = 0; r < 13; r++) if (m[r] != 1 << s0) sm = false; C[n++] = mk(H, T_DRAGON, sm ? 1 : 0); }
   return n;
 }
+// the same play with other suits, where the hand has a choice (m itself among them; at most MAXV)
+#define MAXV 48
+static inline int suitChoices(const Game& g, int p, const Combo& m, Combo* out) {
+  const u64 H = g.hand[p]; out[0] = m;
+  if (m.type == T_PASS || m.type == T_DRAGON || (m.type == T_SINGLE && dingDa(g, p))) return 1;
+  u8 opt[5][6]; int no[5], rk[5], k = 0; long total = 1;
+  for (u64 x = m.set; x; ) {
+    const int r = lowBit(x) >> 2, h = nib(H, r), c = PC4[nib(m.set, r)]; x &= ~(15ull << (4 * r)); rk[k] = r; no[k] = 0;
+    for (int b = 1; b < 16; b++) if ((b & ~h) == 0 && PC4[b] == c) opt[k][no[k]++] = (u8)b;
+    total *= no[k]; k++;
+  }
+  if (total <= 1) return 1;
+  const int top = m.type == T_STRAIGHT || m.type == T_SF ? WINTOP[m.key >> 2] : -1;
+  int n = 0, at[5] = {0, 0, 0, 0, 0};
+  // (too many: the other ranks keep their suits, only the one that decides which is higher changes)
+  const bool few = total > MAXV;
+  while (true) {
+    u64 s = 0; bool ok = true;
+    for (int i = 0; i < k; i++) { s |= (u64)opt[i][at[i]] << (4 * rk[i]); if (few && rk[i] != top && opt[i][at[i]] != nib(m.set, rk[i])) ok = false; }
+    if (ok) {
+      Combo c = m; c.set = s;
+      if (m.type == T_SINGLE) c.key = (u8)lowBit(s); else if (m.type == T_PAIR) c.key = (u8)highBit(s);
+      else if (top >= 0) {
+        const u64 a = 0x1111111111111ull; const bool flush = !(s & ~a) || !(s & ~(a << 1)) || !(s & ~(a << 2)) || !(s & ~(a << 3));
+        if (flush != (m.type == T_SF)) ok = false; c.key = (u8)((m.key & ~3) | CTZ4[nib(s, top)]);
+      }
+      if (ok && beats(c, g.last) && (!g.first || (s & 1)) && n < MAXV) out[n++] = c;
+    }
+    int i = 0; while (i < k && ++at[i] == no[i]) at[i++] = 0;
+    if (i == k) break;
+  }
+  if (!n) { out[0] = m; return 1; }
+  return n;
+}
 // going out now, or a lead with no choice (as `obvious`, from fastCands' plays)
 static inline bool obviousC(const Game& g, int p, const Combo* C, int n, Combo& out) {
   if (!n) { out = PASS(); return true; }

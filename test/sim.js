@@ -8,6 +8,18 @@ const N = +(process.argv[2] || 40), SEED = +(process.argv[3] || 7), SHOWS = proc
 // SWAP=1: a swap game (每局先換 0～3 張), with the swap's buttons read as play buttons now and then, and cards taken out
 // of your row while choosing
 const SWAP = process.env.SWAP === "1";
+// NN=<folder with big2.wasm and net.bin; 1: the page's own>: the advice by the network's search (nn.js) as on the page, a
+// few deals each time, and what it makes of the record checked against the game: every seat's cards played, and the
+// lowest play of each kind each of the others passed on
+const NNDIR = process.env.NN ? (process.env.NN === "1" ? require("path").join(__dirname, "..") : process.env.NN) : null, NN = NNDIR ? require("../nn.js") : null;
+const nnPool = !NN ? null : { nn: true, runNN(P, C, pol) {
+  const opt = { chains: 2, burn: 8, thin: 2 };
+  NN.position(P, pol.seed, opt); nnPool.last = NN.seen();
+  const Q = NN.plays(C), K = C.map((c, i) => i).sort((x, y) => Q[y].pts - Q[x].pts).slice(0, 4).map((i) => C[i]);
+  NN.plays(K); const r = NN.run(12, K.map(() => true)), pts = r.vals.map((v) => v.reduce((x, y) => x + y, 0) / r.n), b = pts.indexOf(Math.max(...pts));
+  const out = { card: K[b], stats: K.map((c, i) => ({ card: c, wins: r.wins[i], pts: pts[i], n: r.n, out: false })), pref: K[0], ms: 0, deals: r.n, nn: true };
+  return { then: (f) => f(out) };
+} };
 // SHOWMISS=0.5: a pair shown large is read as one of its two cards that often (the rank mark of the other card lost);
 // the seat's count is then read before or after the play shown large, either way
 const SHOWMISS = +(process.env.SHOWMISS || 0);
@@ -61,13 +73,16 @@ function reading(g, pile, opt) {
 }
 
 const tally = { games: 0, turns: 0, leadOk: 0, ownerOk: 0, sizeOk: 0, singleKnown: 0, singleTot: 0, singleWrong: 0, advIllegal: 0, advPassWhenLead: 0,
-  countOk: 0, countTot: 0, playedWrong: 0, oppSingles: 0, oppSinglesSeen: 0, misses: [], myOk: 0, playedKnown: 0, playedTot: 0 };
+  nnTurns: 0, byOk: 0, passOk: 0, passLow: 0, passTot: 0, countOk: 0, countTot: 0, playedWrong: 0, oppSingles: 0, oppSinglesSeen: 0, misses: [], myOk: 0, playedKnown: 0, playedTot: 0 };
 const sameSet = (x, y) => B.sameSet(x.set, y.set);
+(async () => {
+if (NN) { const fs = require("fs"), rd = (f) => { const b = fs.readFileSync(require("path").join(NNDIR, f)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.length); }; await NN.make(rd("big2.wasm"), rd("net.bin")); }
 let clock = 0;
 for (let gi = 0; gi < N; gi++) {
   let g = deal();
   const live = LV.create();
   let pile = null, steps = 0;
+  const passT = [0, 1, 2, 3].map(() => [99, 99, 99, 99]), byT = [0, 1, 2, 3].map(() => B.empty());   // (the truth, for NN)
   let feed = (r) => { clock += 700; return live.process(r, clock); };
   // a few settled readings of the table as it is
   const settle = (k) => { let last = null; for (let i = 0; i < k; i++) last = feed(reading(g, pile, {})); return last; };
@@ -155,7 +170,14 @@ for (let gi = 0; gi < N; gi++) {
         if (st.my && B.sameSet(B.fromIds(st.my), g.hand[0])) tally.myOk++;
         for (const c of B.toIds(g.played)) { tally.playedTot++; if (st.played.includes(c)) tally.playedKnown++; }
         for (const c of st.played) if (!B.has(g.played, c)) tally.playedWrong++;
-        const adv = live.advise({ W: M.W, nDet: 12, maxCand: 4 });
+        if (nnPool) nnPool.last = null;
+        const adv = live.advise({ W: M.W, nDet: 12, maxCand: 4, pool: nnPool });
+        if (nnPool && nnPool.last) {
+          tally.nnTurns++;
+          const lo = (x) => { let v = 0; for (let r = 0; r < 8; r++) v |= x[r] << (4 * r); return v; }, hi = (x) => { let v = 0; for (let r = 8; r < 13; r++) v |= x[r] << (4 * (r - 8)); return v; };
+          if ([0, 1, 2, 3].every((q) => nnPool.last.seats[q].by[0] === lo(byT[q]) && nnPool.last.seats[q].by[1] === hi(byT[q]))) tally.byOk++;
+          for (let q = 1; q <= 3; q++) for (let k = 0; k < 4; k++) { if (passT[q][k] === 99 && nnPool.last.seats[q].pass[k] === 99) continue; tally.passTot++; if (nnPool.last.seats[q].pass[k] === passT[q][k]) tally.passOk++; else if (nnPool.last.seats[q].pass[k] < passT[q][k]) tally.passLow++; }
+        }
         if (adv) {
           const L = B.genLegal(g, 0);
           if (adv.risky) tally.risky = (tally.risky || 0) + 1;
@@ -167,6 +189,8 @@ for (let gi = 0; gi < N; gi++) {
     }
     if (!move) move = B.choose(g, p, { type: B.P_SMART });
     if (move.type !== B.T_PASS && p !== 0) { tally.oppSingles += B.count(move.set) === 1 ? 1 : 0; }
+    if (move.type === B.T_PASS) { const k = { [B.T_SINGLE]: 0, [B.T_PAIR]: 1, [B.T_STRAIGHT]: 2, [B.T_FULL]: 3 }[g.last.type]; if (k != null) passT[p][k] = Math.min(passT[p][k], g.last.key); }
+    else for (let r = 0; r < 13; r++) byT[p][r] |= move.set[r];
     B.applyMove(g, move);
     if (move.type !== B.T_PASS) pile = { ids: B.toIds(move.set) };
     // the play shown large for a moment, then the table settles
@@ -199,3 +223,5 @@ if (SHOWMISS) console.log(`pairs shown large read as one card: ${tally.pairMiss 
 if (ROWMISS || HANDMIS) console.log(`your row read short ${tally.rowMiss || 0} times, a card of it misread ${tally.handMis || 0} times: your row right ${pct(tally.myOk, tally.turns)} of your turns, cards played known ${pct(tally.playedKnown, tally.playedTot)}`);
 if (SWAP) console.log(`swaps read right ${tally.swapOk || 0}/${tally.swaps - (tally.misreadDeals || 0)} (+${tally.misreadDeals || 0} with a card of the row dealt misread); you lead first and had to wait out the swap ${tally.waited || 0} (nobody swapped: ${tally.waitedNobody || 0})`);
 if (tally.misses.length) console.log(tally.misses.slice(0, 15).join("\n"));
+if (NN) console.log(`network: ${tally.nnTurns} turns, every seat's cards played right ${pct(tally.byOk, tally.nnTurns)}; passes right ${pct(tally.passOk, tally.passTot)} (taken for lower than they were ${pct(tally.passLow, tally.passTot)})`);
+})();
