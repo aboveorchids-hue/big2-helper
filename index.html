@@ -412,10 +412,10 @@ function redoAdvice(only) {
 }
 
 // ---------- how long the advice simulates (進階設定) ----------
-// The plays are simulated until the best one is clearly ahead (each play drops out once it is behind by more than 2.5
-// standard errors on the same deals; at least 200 deals, at most 1500, at most 2 seconds): about as sure as 1500 deals
-// every time, for about 1.5 times the work of the old fixed 300. The swap advice works the same way on its own numbers
-// (at most 3000 tables, 3 seconds). Both can be changed on the page; they are kept like the other settings.
+// The plays are played out until the best one is clearly ahead (each play drops out once it is behind by more than 2.5
+// standard errors on the same deals), what is left between them is too small to matter (pool.js EPS), or the time is up.
+// The swap advice works the same way on its own numbers. Both can be changed on the page; they are kept like the other
+// settings.
 // play.bonus: for 兼顧, how many more points going out first counts for (see the aim below)
 const BONUS_DEF = 20;
 // the others' passes: a simulated deal giving a seat a hand that could have beaten, without splitting anything up, a play
@@ -423,9 +423,12 @@ const BONUS_DEF = 20;
 // against smart)
 const PASS_W = 0.3;
 const SIM_DEF = {
-  play: { z: 2.5, min: 300, max: 3000, batch: 100, budget: 6000, cand: 8, nest: 2, threads: 0, close: 2, bonus: BONUS_DEF },
-  swap: { z: 2.5, min: 300, max: 8000, batch: 100, budget: 6000 },
+  play: { z: 2.5, min: 300, max: 20000, batch: 100, budget: 6000, cand: 8, nest: 2, threads: 0, close: 0, bonus: BONUS_DEF },
+  swap: { z: 2.5, min: 300, max: 20000, batch: 100, budget: 6000 },
 };
+// (what the defaults were before the AI, b13 to b37: numbers kept from then that are one of these were not chosen by
+// anyone, and become today's)
+const SIM_WERE = { play: { min: [200, 300], max: [1500, 3000], budget: [2000, 6000], nest: [0, 1, 2], close: [2] }, swap: { min: [200, 300], max: [3000, 8000], budget: [3000, 6000] } }, SIM_V = 2;
 // lo..hi keep the page from locking up for long (the simulation runs on the page's own thread)
 const SIM_FIELDS = [
   { k: "z", name: "淘汰門檻（標準誤）", lo: 0.5, hi: 10, step: 0.1, int: false },
@@ -460,6 +463,7 @@ try {
   const d = JSON.parse(localStorage.getItem(SIMSTORE) || "null") || {};
   for (const g of ["play", "swap"]) {
     if (!d[g]) continue;
+    if ((d.v || 1) < SIM_V) for (const k in SIM_WERE[g]) if (SIM_WERE[g][k].includes(d[g][k])) delete d[g][k];
     const v = Object.assign({}, SIM_DEF[g], d[g]);
     if (simProblem(v, g)) log(`記住的${g === "play" ? "出牌" : "換牌"}建議模擬設定用不了，改回預設`);
     else SIM[g] = v;
@@ -476,7 +480,7 @@ function paintSim(g) {
 function setSim(g, v) {
   const changed = fieldsOf(g).filter((f) => v[f.k] !== SIM[g][f.k]).map((f) => f.k);
   SIM[g] = v;
-  try { localStorage.setItem(SIMSTORE, JSON.stringify(SIM)); } catch (e) {}
+  try { localStorage.setItem(SIMSTORE, JSON.stringify(Object.assign({ v: SIM_V }, SIM))); } catch (e) {}
   paintSim(g);
   log(`${g === "play" ? "出牌" : "換牌"}建議模擬：${simText(g)}`);
   // (the bonus alone changes nothing unless the aim is 兼顧)
