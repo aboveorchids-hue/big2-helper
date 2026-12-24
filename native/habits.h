@@ -43,10 +43,17 @@ static Combo greedyMove(const Game& g, int p, const List& L) {
   for (int i = 0; i < L.n; i++) if (!isBomb(L.a[i].type) && (b < 0 || L.a[i].key < L.a[b].key)) b = i;
   return b < 0 ? PASS() : L.a[b];
 }
-enum { H_SMART, H_S, H_RULE, H_GREEDY };
+// the game playing for someone who is away (自動代打): the smallest single it can, PASS on anything else
+static Combo autoMove(const Game& g, const List& L) {
+  if (g.last.type == T_PASS || g.last.type == T_SINGLE) for (int i = 0; i < L.n; i++) if (L.a[i].type == T_SINGLE) return L.a[i];
+  return g.last.type == T_PASS && L.n ? L.a[0] : PASS();
+}
+enum { H_SMART, H_S, H_RULE, H_GREEDY, H_AUTO };
 struct Habit { u8 kind; SmartParams sp; double w[NF]; };
 static inline double bell(Rng& r) { double s = -6; for (int i = 0; i < 12; i++) s += r.uni(); return s; }   // (close to a normal deviate)
-static void randomHabit(Rng& r, Habit& s) {
+// (away: how often one is taken for someone the game plays for)
+static void randomHabit(Rng& r, Habit& s, double away = 0) {
+  if (away > 0 && r.uni() < away) { s.kind = H_AUTO; return; }
   const double u = r.uni();
   s.kind = u < 0.35 ? H_SMART : u < 0.75 ? H_S : u < 0.9 ? H_RULE : H_GREEDY;
   s.sp.hold2 = (i8)(1 + r.below(6)); s.sp.holdTop = (i8)(1 + r.below(7)); s.sp.dangerN = (i8)(1 + r.below(4));
@@ -54,6 +61,6 @@ static void randomHabit(Rng& r, Habit& s) {
 }
 // its play, L as from genLegal with more than one thing to do (see obvious)
 static Combo habitChoice(const Game& g, int p, const List& L, const Habit& s) {
-  return s.kind == H_SMART ? chooseSmart(g, p, L, s.sp) : s.kind == H_S ? chooseS(g, p, L, s.w) : s.kind == H_RULE ? ruleChoice(g, p, L) : greedyMove(g, p, L);
+  return s.kind == H_SMART ? chooseSmart(g, p, L, s.sp) : s.kind == H_S ? chooseS(g, p, L, s.w) : s.kind == H_RULE ? ruleChoice(g, p, L) : s.kind == H_AUTO ? autoMove(g, L) : greedyMove(g, p, L);
 }
 static Combo habitMove(const Game& g, int p, List& L, const Habit& s) { genLegal(g, p, L); Combo o; if (obvious(g, p, L, o)) return o; return habitChoice(g, p, L, s); }

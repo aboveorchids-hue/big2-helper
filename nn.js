@@ -57,6 +57,20 @@
     E.aim(o.ev ? 1 : 0, o.bonus);
     return E.position(seed | 0, o.temp, o.slip, o.beta, o.habit, o.hslip, o.chains, o.burn, o.thin, o.stop);
   }
+  // what was learned of the others in the hands before: { 1: [idea, ...], 2: [...], 3: [...] }, each idea 25 numbers (0 the
+  // AI's equal or 1 a player of habits, which kind, its thresholds and weights); null: nothing. Kept until told otherwise.
+  const REC = 25;
+  function remember(mem) {
+    const x = io(); let a = 0;
+    for (let q = 1; q <= 3; q++) { const L = (mem && mem[q]) || []; x[a++] = L.length; for (const r of L) { x.set(r, a); a += REC; } }
+    E.remember();
+  }
+  // after a hand (position() given its whole record): what it says about each of the others, `most` ideas each
+  function learn(most) {
+    E.learn(most); const y = io(), out = {}; let a = 0;
+    for (let q = 1; q <= 3; q++) { const n = y[a++]; out[q] = []; for (let i = 0; i < n; i++, a += REC) out[q].push([...y.slice(a, a + REC)]); }
+    return out;
+  }
   // (for tests) what it made of the record: { nh, seats: [{ by: [lo, hi], singles, pairs, fives, pass: [single, pair, straight, full] }] }
   function seen() { E.seen(); const y = io(); return { nh: y[0], seats: [0, 1, 2, 3].map((q) => { const a = 1 + 9 * q; return { by: [y[a], y[a + 1]], singles: y[a + 2], pairs: y[a + 3], fives: y[a + 4], pass: [...y.slice(a + 5, a + 9)] }; }) }; }
   // the plays to compare (as engine.js makes them); returns what the network thinks of each at once: { pts, win }
@@ -86,7 +100,7 @@
   }
   const swaps = (count, alive) => go(E.swaps, count, alive);
 
-  const api = { load, make, position, plays, run, swapSet, swaps, seen, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
+  const api = { load, make, position, plays, run, swapSet, swaps, remember, learn, seen, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.B2NN = api;
 })(typeof self !== "undefined" ? self : this);

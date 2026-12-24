@@ -398,13 +398,22 @@
       }
       return out;
     }
-    // the position for the network's search (nn.js): what everyone has played and passed on so far, in order
-    function posOf(S, g) {
-      const R = S.round, events = [];
+    function eventsOf(S) {
+      const events = [];
       for (const e of S.events) {
         if (e.k === "pass") events.push({ s: e.s, c: null, n: 0 });
         else if (e.k === "play" || e.k === "count") events.push({ s: e.s, c: e.c && e.c.length === e.n ? e.c.slice() : null, n: e.n });
       }
+      return events;
+    }
+    // a hand that is over, for what it says about the others (pool.js learn): null when too little of it was seen
+    function handOver(S) {
+      if (!S || !S.events || S.events.filter((e) => e.k === "count" && e.c).length < 3) return null;
+      return { my: (S.my || []).slice(), counts: S.counts.slice(), swap: !!S.swap, last: null, lastP: -1, passed: [], first: false, played: S.played.slice(), events: eventsOf(S) };
+    }
+    // the position for the network's search (nn.js): what everyone has played and passed on so far, in order
+    function posOf(S, g) {
+      const R = S.round, events = eventsOf(S);
       return { my: S.my.slice(), counts: S.counts.slice(), swap: !!S.swap, last: R.lead ? null : { type: g.last.type, key: g.last.key, set: g.last.set }, lastP: g.lastP, passed: R.passed.slice(), first: !!R.first, played: S.played.slice(), events };
     }
     function advise(opts) {
@@ -465,7 +474,7 @@
     function reset() { L.S = ST.blank(); L.ring = []; L.lastO = null; L.waitCount = 0; L.seen = []; L.shows = []; L.disp = [null, null, null, null]; L.busySince = 0; L.odd = null; }
     function restore(S) { if (S && S.v === 2) { L.S = S; L.lastO = null; L.ring = []; } }
     const setSwapMode = (on) => { L.swapMode = !!on; };
-    return { process, advise, passesOf, posOf, reset, restore, recKey, turnKey, setSwapMode, swapInfo, setSwapAdvice, startSwap, get S() { return L.S; } };
+    return { process, advise, passesOf, posOf, handOver, reset, restore, recKey, turnKey, setSwapMode, swapInfo, setSwapAdvice, startSwap, get S() { return L.S; } };
   }
 
   const api = { create, agree, news };

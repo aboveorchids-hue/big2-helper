@@ -11,7 +11,7 @@
 #include "match.cpp"
 #undef main
 
-struct Pos { Game g; int n, ne, kind; Combo C[64]; float V[64]; Ev ev[MAXH]; };
+struct Pos { Game g; int n, ne, kind; Combo C[64]; float V[64]; Ev ev[MAXH]; i8 who[4]; Habit hab[4]; };
 struct Table { Opp o[4]; bool net[4]; Net N; double temp; };   // the three others: a network with chance, or a habit player
 static double probOf(const Game& g, int q, const Combo& m, Table& T, Scratch& w, List& L) {   // how likely seat q was to play m here
   const u64 mk1 = countsKey(m.set);
@@ -52,7 +52,7 @@ static void makePart(int id, int T, int want, const Hero& me, const Hero& on, in
       ev.push_back({p, m.set, pc64(m.set)}); applyMove(g, m);
     }
     if (mine.empty()) continue;
-    const int at = r.below((u32)mine.size()); Pos P; P.g = mine[at]; P.kind = kind; P.ne = nev[at]; if (P.ne > MAXH) continue; for (int i = 0; i < P.ne; i++) P.ev[i] = ev[i];
+    const int at = r.below((u32)mine.size()); Pos P; P.g = mine[at]; P.kind = kind; for (int q = 0; q < 4; q++) { P.who[q] = q && !tb.net[q]; P.hab[q] = q ? tb.o[q].st.h : Habit(); } P.ne = nev[at]; if (P.ne > MAXH) continue; for (int i = 0; i < P.ne; i++) P.ev[i] = ev[i];
     int n = fastCands(P.g, 0, S.w.C); if (P.g.last.type != T_PASS) S.w.C[n++] = PASS(); if (n > 64) continue;
     P.n = n; for (int i = 0; i < n; i++) { P.C[i] = S.w.C[i]; P.V[i] = 0; }
     const int nk = nh[at]; { u64 later[4] = {0, 0, 0, 0}; for (int k = nk - 1; k >= 0; k--) { const int q = hist[k].g.cur; later[q] |= hist[k].m.set; hist[k].later = later[q]; } }
@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
   for (int t = 0; t < T; t++) th.emplace_back([&] {
     g_split = (SplitCache*)calloc(1, sizeof(SplitCache)); std::unique_ptr<Ctx> c(new Ctx); std::vector<Info> in(H.size());
     for (int i; (i = next++) < n; ) for (size_t h = 0; h < H.size(); h++) {
-      c->ev.assign(P[i].ev, P[i].ev + P[i].ne); const auto a = std::chrono::steady_clock::now(); const Combo m = heroMove(H[h], P[i].g, *c, 1000u + i, in[h]); in[h].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+      c->ev.assign(P[i].ev, P[i].ev + P[i].ne); c->fixWho = P[i].who; c->fixHab = P[i].hab; const auto a = std::chrono::steady_clock::now(); const Combo m = heroMove(H[h], P[i].g, *c, 1000u + i, in[h]); in[h].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
       int k = -1; for (int j = 0; j < P[i].n; j++) if (same(P[i].C[j], m)) k = j; if (k < 0) for (int j = 0; j < P[i].n; j++) if (P[i].C[j].type == m.type && countsKey(P[i].C[j].set) == countsKey(m.set)) k = j; R[h][i] = k < 0 ? -99 : P[i].V[k];
     }
     std::lock_guard<std::mutex> l(mu); for (size_t h = 0; h < H.size(); h++) { I[h].deals += in[h].deals; I[h].dec += in[h].dec; I[h].ms += in[h].ms; }

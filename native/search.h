@@ -46,9 +46,15 @@ struct SearchOpt {
   int ev = 1; double bonus = 0;   // your aim: points, with so many more for going out first; or (ev 0) going out first
   int stop = 0;           // > 0: a simulated game ends at your stop-th choice after this play, worth what the network says then
   double habit = 0;       // how likely, before anything is seen, one of the others is a player of habits
+  double recall = 0.7;    // how likely it is still the player remembered (see Memory)
+  double away = 0.05;     // of those: someone away, the game playing for them
   double hslip = 0.2;     // the chance that such a player does something else for once
   int chains = 8, burn = 60, thin = 8;
 };
+// What was learned of each seat in the hands before this one: a handful of ideas of what kind of player sits there, the
+// more of them alike the surer. A new hand starts from these (and, in case someone else sits there now, from no idea).
+#define MAXMEM 64
+struct Memory { int n[4]; i8 who[4][MAXMEM]; Habit hab[4][MAXMEM]; };
 #define MAXH 120
 struct Seen { Game g; Combo m; u64 later; };   // the position someone else played in, what they played, their cards played from then on
 struct Search {
@@ -56,6 +62,8 @@ struct Search {
   int nh; Seen h[MAXH];
   int nc; u64 ch[32][4]; double lw[32][4]; int at; bool ready;
   i8 who[32][4]; Habit hab[32][4];                // each chain's idea of each seat: 0 the network's equal, 1 a player of habits hab
+  const Memory* mem;
+  const i8* fixWho; const Habit* fixHab;          // (tests: what each seat really is, when the search is to be told)
   List L; int cc;                                 // (cc: the chain the deal being played out came from)
   Scratch w; Rng r{1};
   long evals;
@@ -69,7 +77,8 @@ static double explain(Search& S, int q, u64 H, const Habit* hb) {
     Game& t = S.h[k].g; const Combo& m = S.h[k].m;
     const u64 keep = t.hand[q]; t.hand[q] = H | S.h[k].later;
     int n = fastCands(t, q, S.w.C); double p; Combo ob;
-    if (obviousC(t, q, S.w.C, n, ob)) p = !n || (ob.type == m.type && countsKey(ob.set) == countsKey(m.set)) ? 1 : 0, n = n ? n : 1;
+    if (hb && hb->kind == H_AUTO) { S.L.n = n; for (int i = 0; i < n; i++) S.L.a[i] = S.w.C[i]; const Combo c = autoMove(t, S.L); p = c.type == m.type && countsKey(c.set) == countsKey(m.set) ? 1 : 0; n = n < 2 ? 2 : n; }
+    else if (obviousC(t, q, S.w.C, n, ob)) p = !n || (ob.type == m.type && countsKey(ob.set) == countsKey(m.set)) ? 1 : 0, n = n ? n : 1;
     else {
       if (t.last.type != T_PASS) S.w.C[n++] = PASS();
       if (n == 1) p = 1;
@@ -89,6 +98,19 @@ static double explain(Search& S, int q, u64 H, const Habit* hb) {
   return s * S.o.beta;
 }
 // (hands[me]: the cards left over, when more cards have not been seen than the others hold: some were played unread)
+static void randomDeal(Search& S, u64* hands);
+// an idea of what kind of player seat q is, before looking at this hand: remembered, or any
+static int drawType(Search& S, int q, Habit& h) {
+  const Memory* M = S.mem; const int n = M ? M->n[q] : 0;
+  if (n > 0 && S.r.uni() < S.o.recall) {
+    const int i = S.r.below(n); if (!M->who[q][i]) return 0;
+    h = M->hab[q][i];
+    if (h.kind == H_S && S.r.below(2)) for (int k = 0; k < NF; k++) h.w[k] *= 1 + 0.08 * bell(S.r);   // (a little different, or they would soon all be the same)
+    return 1;
+  }
+  if (S.r.uni() >= S.o.habit) return 0;
+  randomHabit(S.r, h, S.o.away); return 1;
+}
 static void randomDeal(Search& S, u64* hands) {
   u8 d[52]; int n = 0; for (u64 x = ALL52 & ~S.g.hand[S.me] & ~S.g.played; x; x &= x - 1) d[n++] = (u8)lowBit(x);
   for (int i = n - 1; i > 0; i--) { const int j = S.r.below(i + 1); const u8 t = d[i]; d[i] = d[j]; d[j] = t; }
@@ -97,10 +119,9 @@ static void randomDeal(Search& S, u64* hands) {
 }
 // one step of a chain: 1 to 3 cards exchanged between two of the others (or one of them and the cards left over)
 static void chainStep(Search& S, int c) {
-  if (S.o.habit > 0 && S.r.below(5) == 0) {   // now and then another idea of what kind of player one of them is
-    const int q = (S.me + 1 + S.r.below(3)) & 3; static B2_TLS Habit h; const int w = S.r.uni() < S.o.habit ? 1 : 0;
+  if (S.o.habit > 0 && !S.fixWho && S.r.below(5) == 0) {   // now and then another idea of what kind of player one of them is
+    const int q = (S.me + 1 + S.r.below(3)) & 3; static B2_TLS Habit h; const int w = drawType(S, q, h);
     if (!w && !S.who[c][q]) return;
-    if (w) randomHabit(S.r, h);
     const double l = explain(S, q, S.ch[c][q], w ? &h : 0), lu = B2_LOG((S.r.next() + 1.0) / 4294967297.0);
     if (l - S.lw[c][q] >= lu) { S.who[c][q] = (i8)w; if (w) S.hab[c][q] = h; S.lw[c][q] = l; }
     return;
@@ -125,12 +146,12 @@ static void chainStep(Search& S, int c) {
   if (la + lb - old < lu) return;
   H[a] = na; H[b] = nb; S.lw[c][a] = la; S.lw[c][b] = lb;
 }
-static void searchInit(Search& S, u32 seed) { S.r = Rng(seed); S.nc = S.o.chains > 32 ? 32 : S.o.chains; S.at = 0; S.ready = false; S.evals = 0; }
+static void searchInit(Search& S, u32 seed) { S.r = Rng(seed); S.nc = S.o.chains > 32 ? 32 : S.o.chains; S.at = 0; S.ready = false; S.evals = 0; S.fixWho = 0; S.fixHab = 0; S.mem = 0; }
 static void searchBurn(Search& S) {
   int any = 0; for (int k = 0; k < S.nh; k++) any++;
   for (int c = 0; c < S.nc; c++) {
     randomDeal(S, S.ch[c]); S.lw[c][S.me] = 0;
-    for (int q = 0; q < 4; q++) { S.who[c][q] = q != S.me && S.r.uni() < S.o.habit ? 1 : 0; if (S.who[c][q]) randomHabit(S.r, S.hab[c][q]); }
+    for (int q = 0; q < 4; q++) { S.who[c][q] = q == S.me ? 0 : (i8)drawType(S, q, S.hab[c][q]); if (S.fixWho) { S.who[c][q] = S.fixWho[q]; S.hab[c][q] = S.fixHab[q]; } }
     if (S.o.beta > 0 && any) { for (int q = 0; q < 4; q++) S.lw[c][q] = q == S.me ? 0 : explain(S, q, S.ch[c][q], B2_HAB(q)); for (int i = 0; i < S.o.burn; i++) chainStep(S, c); }
   }
   S.ready = true;
@@ -141,7 +162,7 @@ static void nextDeal(Search& S, Game& x) {
   if (S.o.habit <= 0 && (S.o.beta <= 0 || !S.nh)) { S.cc = -1; u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) if (q != S.me) x.hand[q] = h[q]; return; }
   if (!S.ready) searchBurn(S);
   const int c = S.cc = S.at; S.at = (S.at + 1) % S.nc;
-  if (S.o.beta <= 0 || !S.nh) { u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) if (q != S.me) { S.ch[c][q] = h[q]; S.who[c][q] = S.r.uni() < S.o.habit ? 1 : 0; if (S.who[c][q]) randomHabit(S.r, S.hab[c][q]); } }
+  if (S.o.beta <= 0 || !S.nh) { u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) if (q != S.me) { S.ch[c][q] = h[q]; S.who[c][q] = (i8)drawType(S, q, S.hab[c][q]); if (S.fixWho) { S.who[c][q] = S.fixWho[q]; S.hab[c][q] = S.fixHab[q]; } } }
   else
   for (int i = 0; i < S.o.thin; i++) chainStep(S, c);
   for (int q = 0; q < 4; q++) if (q != S.me) x.hand[q] = S.ch[c][q];
@@ -163,13 +184,27 @@ static double playOutNet(Search& S, Game& x) {
     const int q = x.cur;
     if (q != S.me && S.cc >= 0 && S.who[S.cc][q]) {
       S.L.n = fastCands(x, q, S.L.a); Combo c;
-      if (!obviousC(x, q, S.L.a, S.L.n, c)) c = habitChoice(x, q, S.L, S.hab[S.cc][q]);
+      if (S.hab[S.cc][q].kind == H_AUTO) c = autoMove(x, S.L);
+      else if (!obviousC(x, q, S.L.a, S.L.n, c)) c = habitChoice(x, q, S.L, S.hab[S.cc][q]);
       applyMove(x, c);
     }
     else if (q == S.me) applyMove(x, netMove(S.N, x, q, S.w, S.r, 0, S.o.ev, S.o.bonus));
     else applyMove(x, netMove(S.N, x, q, S.w, S.r, S.o.oppTemp));
   }
   return pointsFor(x, S.me);
+}
+
+// after a hand (its position and record in S as for the advice): what it says about each seat, for the hands to come;
+// at most `most` ideas a seat, over what M held
+static void searchLearn(Search& S, Memory& M, int most) {
+  static B2_TLS Memory T; for (int q = 0; q < 4; q++) T.n[q] = 0;
+  if (most > MAXMEM) most = MAXMEM;
+  if (!S.ready) searchBurn(S);
+  for (int k = 0; T.n[(S.me + 1) & 3] < most; k++) {
+    const int c = k % S.nc; for (int i = 0; i < 25; i++) chainStep(S, c);
+    for (int q = 0; q < 4; q++) if (q != S.me && T.n[q] < most) { T.who[q][T.n[q]] = S.who[c][q]; T.hab[q][T.n[q]++] = S.hab[c][q]; }
+  }
+  M = T;
 }
 
 // ---- the position from what was seen of the hand so far (the page's record; plays may be missing or not read) ----

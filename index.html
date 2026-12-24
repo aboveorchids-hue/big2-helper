@@ -117,6 +117,7 @@ textarea { width: 100%; min-height: 140px; margin-top: 10px; font-family: var(--
       <button class="btn primary" id="startBtn" type="button">開始讀螢幕</button>
       <button class="btn" id="stopBtn" type="button" hidden>停止</button>
       <button class="btn small" id="newBtn" type="button">新的一局</button>
+      <button class="btn small" id="tableBtn" type="button">換桌</button>
     </div>
     <p class="note support" id="support"></p>
     <div class="set">
@@ -314,6 +315,33 @@ function renderTops() {
 }
 let adviseTimer = null;
 const LOAD_WAIT = 5000;
+// ---------- what the AI has learned of the three others in the hands before (nn.js remember) ----------
+// Kept for the table: from hand to hand, through a reload within MEM_KEEP; forgotten with 換桌.
+const MEMSTORE = "big2-table", MEM_KEEP = 60 * 60 * 1000, KINDS = ["規則型", "權重型", "先出多張型", "新手型", "代打"];
+let tableMem = null;
+try { const d = JSON.parse(localStorage.getItem(MEMSTORE) || "null"); if (d && Date.now() - d.t < MEM_KEEP) tableMem = d.mem; } catch (e) {}
+function memText(m) {
+  return [1, 2, 3].map((q) => {
+    const n = {}; for (const r of m[q]) { const k = r[0] ? KINDS[r[1]] : "AI 型"; n[k] = (n[k] || 0) + 1; }
+    return `${SEAT[q]} ${Object.entries(n).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([k, c]) => `${k} ${Math.round(100 * c / m[q].length)}%`).join("、")}`;
+  }).join("；");
+}
+// a hand is over (S: the record of it): what it says about the others is worked out on the threads, for the next hand
+function handEnded(S) {
+  const P = pool && pool.nn ? live.handOver(S) : null;
+  if (!P) return;
+  const p = pool;
+  p.learn(P, S.shots * 7919 + S.deal).then((m) => {
+    if (!m || p !== pool) return;
+    tableMem = m; try { localStorage.setItem(MEMSTORE, JSON.stringify({ t: Date.now(), mem: m })); } catch (e) {}
+    log(`打完一局，對手的打法比較像：${memText(m)}`);
+  }).catch((e) => log("記對手習慣出錯：" + ((e && e.message) || e)));
+}
+$("tableBtn").addEventListener("click", () => {
+  tableMem = null; if (pool) pool.remember(null);
+  try { localStorage.removeItem(MEMSTORE); } catch (e) {}
+  log("換桌（按鈕）：忘掉之前對手的打法"); setState("換桌了，對手的打法重新認");
+});
 // the play advice's simulation on several threads (pool.js), one fewer than the cores; null: on the page itself (a page
 // opened as a file cannot start threads)
 // (SIM.play.threads: how many, 0 = one fewer than the cores the device reports)
@@ -326,6 +354,7 @@ function makePool() {
   poolReady = null;
   if (pool) {
     const p = pool, t0 = performance.now();
+    p.remember(tableMem);
     poolReady = p.loadNN().then((w) => log(`AI 載入完成（網路 ${w.join("-")}，${Math.round(performance.now() - t0)}ms）`)).catch((e) => { if (p === pool) log(`AI 載不進來，改用手寫玩家的模擬：${(e && e.message) || e}`); }).then(() => { if (p === pool) poolReady = null; });
   }
 }
@@ -646,7 +675,9 @@ function onReading(res, from) {
   let noPlayNow = false;
   if (res && res.myTurn && res.noPlay) { if (!noPlayTurn) { noPlayTurn = true; noPlayNow = true; } }
   else if (res && !res.myTurn) noPlayTurn = false;
+  const before = live.S;
   const st = live.process(res, Date.now());
+  if (live.S.deal !== before.deal) handEnded(before);
   if (noPlayNow) { showNoPlay(); beep(true); log("遊戲顯示沒有更大的牌：PASS"); }
   if (st.bad) for (const b of st.bad) noteBad(b);
   if (noPlayTurn && res.myTurn) return st;
@@ -938,6 +969,7 @@ $("startBtn").addEventListener("click", start);
 $("stopBtn").addEventListener("click", () => stop(false));
 $("fileIn").addEventListener("change", () => { fromFile($("fileIn").files[0]); $("fileIn").value = ""; });
 $("newBtn").addEventListener("click", () => {
+  handEnded(live.S);
   live.reset(); lastShots = 0; shownTurn = null; swapShown = null; save(); renderTrack();
   log("新的一局（按鈕）"); showIdle();
 });

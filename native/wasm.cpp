@@ -40,6 +40,23 @@ EXPORT(maxDeals) int maxDeals() { return MAXDEALS; }
 static inline u64 setAt(int i) { return (u64)(u32)g_io[i] | (u64)(u32)g_io[i + 1] << 32; }
 static inline void putSet(int i, u64 s) { g_io[i] = (int)(u32)s; g_io[i + 1] = (int)(u32)(s >> 32); }
 
+// what was learned of the others in the hands before (search.h Memory): io = for each of the seats 1 to 3 how many ideas,
+// then each: 0 the network's equal or 1 a player of habits, its kind, three thresholds, 20 weights x 10000
+#define MEMREC 25
+static Memory g_mem; static bool g_memOn = false;
+EXPORT(remember) void remember() {
+  int a = 0; g_memOn = false;
+  for (int q = 1; q < 4; q++) {
+    int n = g_io[a++]; if (n < 0) n = 0; if (n > MAXMEM) n = MAXMEM; g_mem.n[q] = n; if (n) g_memOn = true;
+    for (int i = 0; i < n; i++, a += MEMREC) { Habit& h = g_mem.hab[q][i]; g_mem.who[q][i] = (i8)g_io[a]; h.kind = (u8)g_io[a + 1]; h.sp.hold2 = (i8)g_io[a + 2]; h.sp.holdTop = (i8)g_io[a + 3]; h.sp.dangerN = (i8)g_io[a + 4]; for (int k = 0; k < NF; k++) h.w[k] = g_io[a + 5 + k] / 1e4; }
+  }
+}
+// after a hand, its position and record set by position(): what it says about each seat, `most` ideas each, as remember takes
+EXPORT(learn) void learn(int most) {
+  static Memory m; for (int q = 0; q < 4; q++) m.n[q] = 0;
+  searchLearn(*S, m, most); int a = 0;
+  for (int q = 1; q < 4; q++) { g_io[a++] = m.n[q]; for (int i = 0; i < m.n[q]; i++, a += MEMREC) { const Habit& h = m.hab[q][i]; g_io[a] = m.who[q][i]; g_io[a + 1] = m.who[q][i] ? h.kind : 0; g_io[a + 2] = h.sp.hold2; g_io[a + 3] = h.sp.holdTop; g_io[a + 4] = h.sp.dangerN; for (int k = 0; k < NF; k++) g_io[a + 5 + k] = m.who[q][i] && h.kind == H_S ? (int)(h.w[k] * 1e4) : 0; } }
+}
 // what you are after: points (ev 1) with `bonus` more for going out first, or going out first alone (ev 0)
 EXPORT(aim) void aim(int ev, double bonus) { S->o.ev = ev; S->o.bonus = bonus; }
 // the position: io = [your cards (2), cards each seat has (4), swap game, table: type, key, cards (2), whose, who passed,
@@ -50,7 +67,7 @@ EXPORT(position) int position(int seed, double temp, double slip, double beta, d
   for (int i = 0; i < ne; i++) { const int a = 17 + 4 * i; ev[i].seat = g_io[a]; ev[i].set = setAt(a + 1); ev[i].n = g_io[a + 3]; }
   Combo t = mk(setAt(9), g_io[7], g_io[8]);
   searchPrep(*S, setAt(0), g_io + 2, ev, ne, g_io[6], t, g_io[11], g_io[12], g_io[13] != 0, setAt(14));
-  searchInit(*S, (u32)seed);
+  searchInit(*S, (u32)seed); if (g_memOn) S->mem = &g_mem;
   return S->nh;
 }
 // what it made of the record (for tests): io = [choices of the others it can conclude from, then for each seat: cards it
@@ -74,7 +91,7 @@ EXPORT(plays) int plays() {
 static u64 g_mine = 0, g_gave[MAXPLAY];
 EXPORT(swapSet) int swapSet(int seed, double habit) {
   g_mine = setAt(0); g_n = g_io[2] < MAXPLAY ? g_io[2] : MAXPLAY; for (int i = 0; i < g_n; i++) g_gave[i] = setAt(3 + 2 * i);
-  S->o.habit = habit; S->o.stop = 0; S->o.oppTemp = 0; S->o.chains = 1; searchInit(*S, (u32)seed); S->nh = 0; return g_n;
+  S->o.habit = habit; S->o.stop = 0; S->o.oppTemp = 0; S->o.chains = 1; searchInit(*S, (u32)seed); S->nh = 0; if (g_memOn) S->mem = &g_mem; return g_n;
 }
 EXPORT(swaps) int swaps(int count, int aliveLo, int aliveHi) {
   if (count > MAXDEALS) count = MAXDEALS;
@@ -86,7 +103,7 @@ EXPORT(swaps) int swaps(int count, int aliveLo, int aliveHi) {
     u64 h[4] = {g_mine, 0, 0, 0}, gave[4]; for (int i = 0; i < 39; i++) h[1 + i / 13] |= 1ull << k[i];
     for (int q = 1; q < 4; q++) gave[q] = othersSwap(h[q], r);
     const u32 mix = r.next(); S->cc = 0;
-    for (int q = 1; q < 4; q++) { S->who[0][q] = r.uni() < S->o.habit ? 1 : 0; if (S->who[0][q]) randomHabit(r, S->hab[0][q]); }
+    for (int q = 1; q < 4; q++) S->who[0][q] = (i8)drawType(*S, q, S->hab[0][q]);
     for (int i = 0; i < g_n; i++) if (alive >> i & 1) {
       u64 x[4] = {h[0], h[1], h[2], h[3]}; gave[0] = g_gave[i]; Rng m(mix); swapCards(x, gave, m);
       int cur = 0; for (int q = 0; q < 4; q++) if (x[q] & 1) cur = q;

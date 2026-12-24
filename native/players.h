@@ -183,6 +183,7 @@ static Combo topS(const Game& g, int p, const List& L, const double* w, int rank
 static Combo oppMove(const Game& g, int p, Opp& o, List& L) {
   genLegal(g, p, L);
   if (!L.n) return PASS();
+  if (o.kind == O_AUTO) return autoMove(g, L);
   const int nH = cnt(g, p);
   for (int i = 0; i < L.n; i++) if (sizeOf(L.a[i]) == nH) return L.a[i];
   const bool lead = g.last.type == T_PASS;
@@ -192,11 +193,6 @@ static Combo oppMove(const Game& g, int p, Opp& o, List& L) {
     return topS(g, p, L, W0, 0);
   }
   if (o.kind == O_GREEDY) return greedyMove(g, p, L);
-  if (o.kind == O_AUTO) {
-    if (!lead && g.last.type != T_SINGLE) return PASS();
-    for (int i = 0; i < L.n; i++) if (L.a[i].type == T_SINGLE) return L.a[i];
-    return lead ? L.a[0] : PASS();
-  }
   if (o.kind == O_STYLE) {
     const Style& s = o.st;
     if (lead && L.n == 1) return L.a[0];

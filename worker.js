@@ -9,9 +9,11 @@ let at = null;   // the position (or hand to swap from) the network is set to: i
 const did = {
   nnLoad: () => NN.load(self.location.search),
   // d.P the position, d.C the plays; d.pos its number: the next requests about it need not say it again
-  nnPlays: (d) => { NN.position(d.P, d.seed, d.opt); at = null; return NN.plays(d.C); },
-  nn: (d) => { if (at !== d.pos) { NN.position(d.P, d.seed, d.opt); NN.plays(d.C); at = d.pos; } return NN.run(Math.min(d.count, NN.maxDeals), d.alive); },
-  nnSwap: (d) => { if (at !== d.pos) { NN.swapSet(d.my, d.gaves, d.seed, d.opt); at = d.pos; } return NN.swaps(Math.min(d.count, NN.maxDeals), d.alive); },
+  nnPlays: (d) => { NN.remember(d.mem); NN.position(d.P, d.seed, d.opt); at = null; return NN.plays(d.C); },
+  nn: (d) => { if (at !== d.pos) { NN.remember(d.mem); NN.position(d.P, d.seed, d.opt); NN.plays(d.C); at = d.pos; } return NN.run(Math.min(d.count, NN.maxDeals), d.alive); },
+  nnSwap: (d) => { if (at !== d.pos) { NN.remember(d.mem); NN.swapSet(d.my, d.gaves, d.seed, d.opt); at = d.pos; } return NN.swaps(Math.min(d.count, NN.maxDeals), d.alive); },
+  // a hand that is over (d.P its whole record): what it says about each of the others
+  nnLearn: (d) => { NN.remember(d.mem); NN.position(d.P, d.seed, Object.assign({ burn: 80 }, d.opt)); at = null; return NN.learn(d.most); },
   swap: (d) => self.B2Swap.runTables(d.my, d.gaves, d.alive, d.seed, d.count, d.opts),
   play: (d) => self.Big2.pimcRun(d.g, d.p, d.C, d.pol, d.seed, d.count, d.alive),
 };
