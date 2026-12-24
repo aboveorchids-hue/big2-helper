@@ -60,7 +60,7 @@ static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& in
     static std::atomic<long> okn{0}, bad{0}; bool good = S.nh == (int)c.hist.size() && same1(S.g, g); for (int k = 0; good && k < S.nh; k++) good = same1(S.h[k].g, c.hist[k].g) && same(S.h[k].m, c.hist[k].m);
     (good ? okn : bad)++; if ((okn + bad) % 1000 == 0) fprintf(stderr, "history: %ld the same, %ld not\n", (long)okn, (long)bad);
   }
-  searchInit(S, seed); if (h.num("told", 0) > 0) { S.fixWho = c.fixWho; S.fixHab = c.fixHab; } S.o.recall = h.num("recall", 0.85); S.o.step = h.num("step", 0); S.o.know = (int)h.num("know", 1); S.mem = c.mem; S.people = c.people;
+  searchInit(S, seed); if (h.num("told", 0) > 0) { S.fixWho = c.fixWho; S.fixHab = c.fixHab; } S.o.recall = h.num("recall", 0.85); S.o.know = (int)h.num("know", 1); S.mem = c.mem; S.people = c.people;
   Combo C[MAXC]; float out[2 * MAXC]; int n = fastCands(g, 0, C); Combo ob;
   if (obviousC(g, 0, C, n, ob)) return ob;
   if (g.last.type != T_PASS) C[n++] = PASS();
@@ -137,7 +137,7 @@ static void swapHands(u64* h, u32 seed, u64 mine, bool useMine) { Rng r(seed); u
 static void learnHand(const Hero& h, const Game& g, Ctx& c, u32 seed) {
   Search& S = *c.S; int count[4]; for (int q = 0; q < 4; q++) count[q] = std::max(1, cnt(g, q)); const u64 mine = g.hand[0] ? g.hand[0] : 0;
   netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); S.me = 0; searchPrep(S, mine, count, c.ev.data(), (int)c.ev.size(), g.swap, PASS(), -1, 0, false, g.played);
-  searchInit(S, seed); S.mem = c.mem; S.people = c.people; S.o.recall = h.num("recall", 0.85); S.o.step = h.num("step", 0); S.o.habit = h.num("habit", 0); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 400); S.o.gap = (int)h.num("lgap", 100);
+  searchInit(S, seed); S.mem = c.mem; S.people = c.people; S.o.recall = h.num("recall", 0.85); S.o.habit = h.num("habit", 0); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 400); S.o.gap = (int)h.num("lgap", 100);
   if (h.num("cards", 0) > 0) { searchKnow(S); FitSeen e; for (int q = 1; q < 4; q++) { fitLearn(S, q, &g.hand[q], 1, S.post[q], e); fitAdd(c.mem->fit[q], e); } }   // (cards=1: their weights only, told what they held: quick)
   else { static thread_local Learned got; searchLearn(S, got, 48); memoryAdd(*c.mem, c.people, got, S.o.turn); }
 }

@@ -49,7 +49,6 @@ struct SearchOpt {
   double recall = 0.85;   // how likely it is still the player remembered (see Memory)
   double turn = 0.5;      // (after a hand: someone else sits there when more of the ideas than this are new ones)
   double near = 0.08;     // how far such a player's weights may be from those remembered
-  double step = 0;        // ... and how often one of the numbers of the other kinds is one more or less
   double away = 0.05;     // of those: someone away, the game playing for them
   double hslip = 0.2;     // the chance that such a player does something else for once
   double hplay = 0;       // the same in the simulated games (it then plays as the network might, temperature 2)
@@ -153,8 +152,8 @@ static void fitScores(const Game& g, int p, const Habit& h, const Combo* C, int 
   for (int i = 0; i < n; i++) u[i] = scoreS(g, p, C[i], s0, U, h.w) + h.q * out[2 * i] / 2;
 }
 
-// how well hand H (now) for seat q explains its plays so far
-static double explain(Search& S, int q, u64 H, const Habit* hb) {
+// how well hand H (now) for seat q explains its plays so far (at most 0; once it is sure to be less than need, it stops: -1e300)
+static double explain(Search& S, int q, u64 H, const Habit* hb, double need = -1e300) {
   double s = 0;
   for (int k = 0; k < S.nh; k++) {
     if (S.h[k].g.cur != q) continue;
@@ -182,7 +181,7 @@ static double explain(Search& S, int q, u64 H, const Habit* hb) {
     }
     t.hand[q] = keep;
     const double sl = !hb ? S.o.slip : hb->kind == H_FIT ? 0.05 : S.o.hslip;
-    s += B2_LOG((1 - sl) * p + sl / (n < 2 ? 2 : n));
+    s += B2_LOG((1 - sl) * p + sl / (n < 2 ? 2 : n)); if (s * S.o.beta < need) return -1e300;
   }
   return s * S.o.beta;
 }
@@ -196,7 +195,6 @@ static int drawType(Search& S, int q, Habit& h, i8& old) {
     const int i = S.r.below(n); old = 1; if (!M->who[q][i]) return 0;
     h = M->hab[q][i]; if (h.kind == H_FIT) { drawFit(S.r, S.post[q], h); return 1; }
     if (h.kind == H_S && S.r.below(2)) for (int k = 0; k < NF; k++) h.w[k] *= 1 + S.o.near * bell(S.r);   // (a little different, or they would soon all be the same)
-    if (S.o.step > 0 && (h.kind == H_SMART || h.kind == H_SAVER || h.kind == H_BULLY) && S.r.uni() < S.o.step) { const int k = S.r.below(3); i8& v = !k ? h.sp.hold2 : k == 1 ? h.sp.holdTop : h.sp.dangerN; v = (i8)(v + (S.r.below(2) ? 1 : -1)); if (v < 1) v = 1; }
     return 1;
   }
   const double u = S.r.uni(); if (u < S.share[0]) return 0;
@@ -214,7 +212,7 @@ static void chainStep(Search& S, int c) {
   if (S.o.habit > 0 && !S.fixWho && S.r.below(5) == 0) {   // now and then another idea of what kind of player one of them is
     const int q = (S.me + 1 + S.r.below(3)) & 3; static B2_TLS Habit h; i8 old; const int w = drawType(S, q, h, old);
     if (!w && !S.who[c][q] && old == S.rec[c][q]) return;
-    const double l = explain(S, q, S.ch[c][q], w ? &h : 0), lu = B2_LOG((S.r.next() + 1.0) / 4294967297.0);
+    const double lu = B2_LOG((S.r.next() + 1.0) / 4294967297.0), l = explain(S, q, S.ch[c][q], w ? &h : 0, S.lw[c][q] + lu);
     if (l - S.lw[c][q] >= lu) { S.who[c][q] = (i8)w; S.rec[c][q] = old; if (w) S.hab[c][q] = h; S.lw[c][q] = l; }
     return;
   }
@@ -230,11 +228,11 @@ static void chainStep(Search& S, int c) {
     t = H[b] & ~xb; for (int j = S.r.below(pc64(t)); j > 0; j--) t &= t - 1; xb |= t & -t;
   }
   const u64 na = (H[a] & ~xa) | xb, nb = (H[b] & ~xb) | xa;
-  const double la = explain(S, a, na, B2_HAB(a)), old = S.lw[c][a] + S.lw[c][b];
-  // (the chance to take it drawn first, so a hopeless first hand saves working out the second)
-  const double lu = B2_LOG((S.r.next() + 1.0) / 4294967297.0);
+  // (the chance to take it drawn first, so a hopeless hand need not be worked out to the end)
+  const double old = S.lw[c][a] + S.lw[c][b], lu = B2_LOG((S.r.next() + 1.0) / 4294967297.0);
+  const double la = explain(S, a, na, B2_HAB(a), old + lu);
   if (la - old < lu) return;   // (the second is at most 0)
-  const double lb = b == S.me ? 0 : explain(S, b, nb, B2_HAB(b));
+  const double lb = b == S.me ? 0 : explain(S, b, nb, B2_HAB(b), old + lu - la);
   if (la + lb - old < lu) return;
   H[a] = na; H[b] = nb; S.lw[c][a] = la; S.lw[c][b] = lb;
 }

@@ -111,7 +111,7 @@ static void makePart(int id, int T, int want, const Hero& me, const Hero& on, in
 // whole games would show, with a small part of the luck.
 struct Tell { int table, kind, hand; std::vector<float> d, e; std::vector<char> other; std::string what; };
 static std::string text(u64 s) { std::string t; for (u64 x = s; x; x &= x - 1) { const int b = lowBit(x); if (!t.empty()) t += ' '; t += "3456789TJQKA2"[b >> 2]; t += "cdhs"[b & 3]; } return t.empty() ? "PASS" : t; }
-static std::string learnKey(const Hero& h) { std::string k; for (const char* x : {"net", "fit", "habit", "recall", "step", "lburn", "lgap"}) { auto i = h.o.find(x); k += (i == h.o.end() ? "" : i->second) + "|"; } return k; }
+static std::string learnKey(const Hero& h) { std::string k; for (const char* x : {"net", "fit", "habit", "recall", "lburn", "lgap"}) { auto i = h.o.find(x); k += (i == h.o.end() ? "" : i->second) + "|"; } return k; }
 // calib: for the plays the search compares at a choice: what the network says (points, win), what each advice's simulated
 // games say (the average of each half of them; the first advice: also what the network says at your next choices in them) and
 // what the play is really worth (as in duel) -> <file>, a line a play, for finding out how much each should count and which
