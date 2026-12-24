@@ -37,7 +37,12 @@ enum {
   F_SWAP = F_OF + 9,        // a swap game or not (2)
   F_FIRST = F_SWAP + 2,     // the opening play
   F_MINN = F_FIRST + 1,     // the fewest cards any of the others has (0..13)
-  NIN = F_MINN + 14
+  F_SPL = F_MINN + 14,      // your cards left as the fewest plays: its singles (13 ranks), pairs (13), straights (10), full houses (13), quads (13), straight flushes (10)
+  F_LSN = F_SPL + 72,       // how many singles that split has (0..7+)
+  F_LSB = F_LSN + 8,        // its 4 lowest singles: unseen cards above each (8 steps)
+  F_UWIN = F_LSB + 32,      // straights the cards not seen can still make (10)
+  F_UTRI = F_UWIN + 10,     // how many ranks have 3 or more not seen (0..5+)
+  NIN = F_UTRI + 6
 };
 #define MAXF 256
 static inline int bucketUp(int n) { return n <= 4 ? n : n <= 6 ? 5 : n <= 9 ? 6 : 7; }      // 0 1 2 3 4 5-6 7-9 10+
@@ -72,6 +77,9 @@ static inline int stateFeats(const Game& g, int p, u16* f) {
   f[n++] = (u16)(F_SWAP + (g.swap ? 1 : 0));
   if (g.first) f[n++] = F_FIRST;
   f[n++] = (u16)(F_MINN + mn);
+  u64 any = U | (U >> 1); any |= any >> 2; any &= 0x1111111111111ull;
+  for (int o = 0; o < 10; o++) if ((any & WINBITS[o]) == WINBITS[o]) f[n++] = (u16)(F_UWIN + o);
+  { const u64 k = countsKey(U), M = 0x1111111111111ull; const int t = pc64(((k >> 2) & M) | ((k >> 1) & k & M)); f[n++] = (u16)(F_UTRI + (t > 5 ? 5 : t)); }
   return n;
 }
 // your cards (left after play m)
@@ -97,7 +105,22 @@ static inline int playFeats(const Game& g, int p, const Combo& m, u16* f) {
   }
   const Split sp = splitHand(H2);
   f[n++] = (u16)(F_STEPS + sp.steps);
-  f[n++] = (u16)(F_NCTRL + (n2 ? nonCtrlOf(H2, sp, U) : 0));
+  // the split's plays, and how many of them someone could beat
+  {
+    int nc = 0, ns = 0; u64 rest = H2; const int hU = U ? highBit(U) : -1; int topPair = -1;
+    for (int r = hU >> 2; r >= 0; r--) { const int k = nib(U, r); if (PC4[k] >= 2) { topPair = r * 4 + MSB4[k]; break; } }
+    for (int i = 0; i < sp.nf; i++) {
+      const Combo c = pieceFive(rest, sp.f[i]); rest &= ~c.set; if (beatableBy(c, U)) nc++;
+      f[n++] = (u16)(F_SPL + (c.type == T_STRAIGHT ? 26 + (c.key >> 2) : c.type == T_FULL ? 36 + c.key : c.type == T_QUADS ? 49 + c.key : 62 + (c.key >> 2)));
+    }
+    while (rest) {
+      const int r = lowBit(rest) >> 2; int k = nib(rest, r); rest &= ~(15ull << (4 * r));
+      if (PC4[k] >= 2) f[n++] = (u16)(F_SPL + 13 + r);
+      while (PC4[k] >= 2) { const int a = CTZ4[k], b = CTZ4[k & ~(1 << a)]; k &= ~((1 << a) | (1 << b)); if (topPair > r * 4 + b) nc++; }
+      if (k) { const int c = r * 4 + CTZ4[k]; f[n++] = (u16)(F_SPL + r); if (hU > c) nc++; if (ns < 4) f[n++] = (u16)(F_LSB + ns * 8 + bucketUp(pc64(U >> c))); ns++; }
+    }
+    f[n++] = (u16)(F_NCTRL + nc); f[n++] = (u16)(F_LSN + (ns > 7 ? 7 : ns));
+  }
   { int w = sp.weak / 12; f[n++] = (u16)(F_WEAK + (w > 15 ? 15 : w)); }
   u64 x = H2;
   for (int i = 0; i < 5 && x; i++) { const int c = highBit(x); x &= ~(1ull << c); f[n++] = (u16)(F_TOPC + i * 8 + bucketUp(pc64(U >> c))); }   // (U never holds c itself)

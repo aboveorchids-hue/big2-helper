@@ -38,6 +38,7 @@ struct SearchOpt {
   double slip = 0.15;     // the chance of a play for no reason the network can see
   double beta = 1.0;      // how far to trust what their plays say (0: not at all, every deal as likely)
   double oppTemp = 0;     // the others' plays in the simulated games: the network's best (0) or one of the near best
+  int stop = 0;           // > 0: a simulated game ends at your stop-th choice after this play, worth what the network says then
   int chains = 8, burn = 60, thin = 8;
 };
 #define MAXH 120
@@ -119,6 +120,68 @@ static void nextDeal(Search& S, Game& x) {
   for (int i = 0; i < S.o.thin; i++) chainStep(S, c);
   for (int q = 0; q < 4; q++) x.hand[q] = S.ch[c][q];
 }
-static void playOutNet(Search& S, Game& x) {
-  for (int k = 0; k < 400 && x.winner < 0; k++) applyMove(x, netMove(S.N, x, x.cur, S.w, S.r, x.cur == S.me ? 0 : S.o.oppTemp));
+// a game played on from x: your points at the end (or the network's value of your best play where it stops)
+static double playOutNet(Search& S, Game& x) {
+  int mine = 0;
+  for (int k = 0; k < 400 && x.winner < 0; k++) {
+    if (S.o.stop > 0 && x.cur == S.me) {
+      int n = fastCands(x, S.me, S.w.C); Combo ob;
+      if (obviousC(x, S.me, S.w.C, n, ob)) { applyMove(x, ob); continue; }
+      if (x.last.type != T_PASS) S.w.C[n++] = PASS();
+      if (n == 1) { applyMove(x, S.w.C[0]); continue; }
+      netPlays(S.N, x, S.me, S.w.C, n, S.w.out);
+      int b = 0; for (int i = 1; i < n; i++) if (S.w.out[2 * i] > S.w.out[2 * b]) b = i;
+      if (++mine >= S.o.stop) return S.w.out[2 * b];
+      applyMove(x, S.w.C[b]); continue;
+    }
+    applyMove(x, netMove(S.N, x, x.cur, S.w, S.r, x.cur == S.me ? 0 : S.o.oppTemp));
+  }
+  return pointsFor(x, S.me);
+}
+
+// ---- the position from what was seen of the hand so far (the page's record; plays may be missing or not read) ----
+struct Ev { int seat; u64 set; int n; };   // in order: who, the cards (0: not read), how many (0: PASS)
+static bool classify(u64 set, Combo& c) {
+  static B2_TLS List L; L.n = 0; const int n = pc64(set);
+  if (n == 1) genSingles(set, L); else if (n == 2) genPairs(set, L);
+  else if (n == 5) { genStraights(set, L, true, true); genFulls(set, L); genQuads(set, L); } else if (n == 13) genDragon(set, L);
+  for (int i = 0; i < L.n; i++) if (L.a[i].set == set) { c = L.a[i]; return true; }
+  return false;
+}
+static inline u64 anyCards(int n) { return n <= 0 ? 0 : (1ull << n) - 1; }   // (a hand not known: only how many cards counts)
+// mine: your cards now; count[q]: cards each seat has now; the table now: last, lastP, passed; played: every card known to
+// be gone. Fills in S.g (the position now) and S.h (each choice the others had, what they made of it).
+static void searchPrep(Search& S, u64 mine, const int* count, const Ev* ev, int ne, int swap, const Combo& last, int lastP, int passed, bool first, u64 played) {
+  const int me = S.me; Game g; u64 h[4]; int c[4];
+  static B2_TLS u8 ok[MAXH];   // whether anything can be concluded from S.h[i]
+  h[me] = mine; for (int q = 0; q < 4; q++) c[q] = count[q];
+  for (int i = 0; i < ne; i++) { c[ev[i].seat] += ev[i].n; if (ev[i].seat == me) h[me] |= ev[i].set; }
+  for (int q = 0; q < 4; q++) if (q != me) h[q] = anyCards(c[q] > 13 ? 13 : c[q]);
+  newGame(g, h, ne ? ev[0].seat : me, swap);
+  int n = 0; bool table = true;   // table: the play on the table was read
+  for (int i = 0; i < ne; i++) {
+    const int q = ev[i].seat; Combo m = PASS(); bool read = true;
+    if (ev[i].n) read = pc64(ev[i].set) == ev[i].n && classify(ev[i].set, m);
+    // seats passed over must have passed (their sign not read); on an empty table, someone else leads than expected
+    for (int k = 0; k < 4 && g.cur != q; k++) { if (g.last.type == T_PASS) { g.cur = (i8)q; break; } if (table) noteMove(g, g.cur, PASS()); else g.passed |= 1 << g.cur; nextTurn(g, g.cur); }
+    if (!ev[i].n && g.last.type == T_PASS) continue;   // (a PASS sign still up from the round before)
+    if (ev[i].n && read && table && g.last.type != T_PASS && !beats(m, g.last)) { g.last = PASS(); g.lastP = -1; g.passed = 0; }   // (a new round: passes not seen)
+    if (q != me && n < MAXH) { S.h[n].g = g; S.h[n].m = m; S.h[n].later = ev[i].set; ok[n] = read && (table || g.last.type == T_PASS) ? 1 : ev[i].n && !read ? 2 : 0; n++; }
+    if (!ev[i].n) { if (table) noteMove(g, q, m); else g.passed |= 1 << q; }
+    else {
+      c[q] -= ev[i].n;
+      if (read) noteMove(g, q, m);
+      else { g.played |= ev[i].set; g.by[q] |= ev[i].set; g.last = mk(ev[i].set, T_SINGLE, 0); g.lastP = (i8)q; g.first = false; }
+      g.hand[q] = q == me ? g.hand[q] & ~ev[i].set : anyCards(c[q]); table = read;
+    }
+    nextTurn(g, q);
+  }
+  // their cards played from each choice on; from choices before cards that were not read, nothing is concluded
+  u64 later[4] = {0, 0, 0, 0}; bool lost[4] = {false, false, false, false};
+  for (int k = n - 1; k >= 0; k--) { const int q = S.h[k].g.cur; later[q] |= S.h[k].later; S.h[k].later = later[q]; if (ok[k] == 2) lost[q] = true; ok[k] = ok[k] == 1 && !lost[q]; }
+  S.nh = 0; for (int k = 0; k < n; k++) if (ok[k]) S.h[S.nh++] = S.h[k];
+  // the table now, as given
+  g.hand[me] = mine; for (int q = 0; q < 4; q++) if (q != me) g.hand[q] = anyCards(count[q]);
+  g.played = (played | g.played) & ~mine; g.last = last; g.lastP = (i8)lastP; g.passed = (u8)passed; g.cur = (i8)me; g.first = first; g.winner = -1;
+  S.g = g;
 }

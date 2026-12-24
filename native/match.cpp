@@ -1,8 +1,11 @@
 // Whole games with you (seat 0) played by one kind of advice against three opponents of a kind, every kind of advice on
 // the same deals (each deal four times, you getting each hand once), as test/match.js but native:
-//   match <deals> <opponents> <you> [<you> ...]        env: SEED, JOBS, SWAP=1
+//   match <deals> <opponents> <you> [<you> ...]        env: SEED, JOBS, SWAP=1, TIME=<seconds>
+//   (TIME: no new deals after that long; the results are then over the deals played by all)
 //   opponents: smart s mix noisy greedy pimc rule auto style, or nn:<net file> (three seats of a network)
 //   you: smart | s | b37[:max=600] | nn:net=<file> | search:net=<file>[,deals=200,cand=8,beta=1,temp=2,slip=.15,prior=60,...]
+//   any of them with ,save=<file>: every game's result kept there; file:<file> is then compared without playing again (the
+//   same SEED, opponents and at least as many deals)
 // Prints points per game (± standard error over deals), how often you go out first, and the difference from the first.
 #define B2_TLS thread_local
 #include "players.h"
@@ -36,16 +39,21 @@ static Hero parse(const std::string& s) {
   return h;
 }
 struct Info { long deals = 0, dec = 0; double ms = 0; };
-struct Ctx { List L; std::unique_ptr<Search> S{new Search}; std::vector<PassRec> passes; std::vector<Seen> hist; };
+struct Ctx { List L; std::unique_ptr<Search> S{new Search}; std::vector<PassRec> passes; std::vector<Seen> hist; std::vector<Ev> ev; };
 
 // the search's advice: racing as pool.js does (deals in batches, a play dropped once clearly behind), the network's own
 // values counted as `prior` deals
 static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info) {
   Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3);
   S.g = g; S.me = 0; S.nh = 0;
-  S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
-  for (auto& e : c.hist) if (S.nh < MAXH) S.h[S.nh++] = e;
-  { u64 later[4] = {0, 0, 0, 0}; for (int k = S.nh - 1; k >= 0; k--) { const int q = S.h[k].g.cur; later[q] |= S.h[k].m.set; S.h[k].later = later[q]; } }
+  S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.stop = (int)h.num("stop", 0); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
+  int count[4]; for (int q = 0; q < 4; q++) count[q] = cnt(g, q);
+  searchPrep(S, g.hand[0], count, c.ev.data(), (int)c.ev.size(), g.swap, g.last, g.lastP, g.passed, g.first, g.played);
+  if (getenv("CHECK")) {   // what the search makes of the plays seen, against the game as it was
+    auto same1 = [](const Game& a, const Game& b) { for (int q = 0; q < 4; q++) if (cnt(a, q) != cnt(b, q) || a.by[q] != b.by[q] || a.singles[q] != b.singles[q] || a.pairs[q] != b.pairs[q] || a.fives[q] != b.fives[q] || a.pSingle[q] != b.pSingle[q] || a.pPair[q] != b.pPair[q] || a.pStraight[q] != b.pStraight[q] || a.pFull[q] != b.pFull[q]) return false; return a.played == b.played && same(a.last, b.last) && (a.last.type == T_PASS || a.lastP == b.lastP) && a.passed == b.passed && a.cur == b.cur && a.first == b.first; };
+    static std::atomic<long> okn{0}, bad{0}; bool good = S.nh == (int)c.hist.size() && same1(S.g, g); for (int k = 0; good && k < S.nh; k++) good = same1(S.h[k].g, c.hist[k].g) && same(S.h[k].m, c.hist[k].m);
+    (good ? okn : bad)++; if ((okn + bad) % 1000 == 0) fprintf(stderr, "history: %ld the same, %ld not\n", (long)okn, (long)bad);
+  }
   searchInit(S, seed);
   Combo C[MAXC]; float out[2 * MAXC]; int n = fastCands(g, 0, C); Combo ob;
   if (obviousC(g, 0, C, n, ob)) return ob;
@@ -63,7 +71,7 @@ static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& in
   while (d < mx) {
     for (int b = 0; b < batch && d < mx; b++, d++) {
       Game base; nextDeal(S, base);
-      for (int i = 0; i < m; i++) if (alive[i]) { Game x = base; applyMove(x, P[i]); playOutNet(S, x); const double s = pointsFor(x, 0); sum[i] += s; V[i].push_back((float)s); }
+      for (int i = 0; i < m; i++) if (alive[i]) { Game x = base; applyMove(x, P[i]); const double s = playOutNet(S, x); sum[i] += s; V[i].push_back((float)s); }
     }
     if (d < mn) continue;
     // (values with the prior: the network's, moved by the same amount for every play to where the simulated ones are)
@@ -108,7 +116,7 @@ static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppN
   if (swap) swapHands(hd, seed ^ 0x5bd1e995u ^ rot, 0, false);
   int cur = 0; for (int q = 0; q < 4; q++) if (hd[q] & 1) cur = q;
   Game g; newGame(g, hd, cur, swap); Opp o[4]; for (int q = 1; q < 4; q++) o[q] = makeOpp(oppNet ? O_S : kind, q, (u64)seed * 4 + rot);
-  c.passes.clear(); c.hist.clear(); Net ON; if (oppNet) netBind(ON, oppNet->net.m.get(), oppNet->net.w1, oppNet->net.w2, oppNet->net.w3); Rng nr(seed * 31 + rot);
+  c.passes.clear(); c.hist.clear(); c.ev.clear(); Net ON; if (oppNet) netBind(ON, oppNet->net.m.get(), oppNet->net.w1, oppNet->net.w2, oppNet->net.w3); Rng nr(seed * 31 + rot);
   for (int k = 1; g.winner < 0 && k <= 400; k++) {
     const int p = g.cur; Combo m;
     if (!p) m = heroMove(h, g, c, (u32)((u64)seed * 131 + rot * 17 + k * 7), info);
@@ -117,25 +125,38 @@ static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppN
       if (m.type == T_PASS && g.last.type != T_PASS) c.passes.push_back({p, g.last});
       Seen e; e.g = g; e.m = m; e.later = 0; c.hist.push_back(e);
     }
+    c.ev.push_back({p, m.set, pc64(m.set)});
     applyMove(g, m);
   }
   return {pointsFor(g, 0), g.winner == 0};
 }
 int main(int argc, char** argv) {
   if (argc < 4) { fprintf(stderr, "match <deals> <opponents> <you> ...\n"); return 1; }
-  const int deals = atoi(argv[1]); std::string opp = argv[2]; std::vector<Hero> H; for (int i = 3; i < argc; i++) H.push_back(parse(argv[i]));
+  int deals = atoi(argv[1]); const double limit = getenv("TIME") ? atof(getenv("TIME")) : 1e18; std::string opp = argv[2]; std::vector<Hero> H; for (int i = 3; i < argc; i++) H.push_back(parse(argv[i]));
   const u32 seed0 = getenv("SEED") ? (u32)atoll(getenv("SEED")) : 1; const int T = getenv("JOBS") ? atoi(getenv("JOBS")) : (int)std::thread::hardware_concurrency(); const bool swap = getenv("SWAP") && *getenv("SWAP") == '1';
   int kind = -1; for (int i = 0; i < O_N; i++) if (opp == ONAME[i]) kind = i;
   Hero on; const bool useNet = opp.rfind("nn:", 0) == 0; if (useNet) on = parse(opp.find('=') == std::string::npos ? "nn:net=" + opp.substr(3) : opp); else if (kind < 0) { fprintf(stderr, "opponents? %s\n", opp.c_str()); return 1; }
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<std::vector<Res>> R(H.size(), std::vector<Res>(deals * 4)); std::vector<Info> I(H.size()); std::mutex mu; std::atomic<int> next{0};
   std::vector<std::thread> th;
+  std::vector<char> done(H.size(), 0), full(deals, 0);
+  for (size_t i = 0; i < H.size(); i++) if (H[i].name == "file") {
+    const std::string path = H[i].spec.substr(5); FILE* f = fopen(path.c_str(), "rb"); double x[2]; int k = 0; char key[96] = {0}; std::string want = opp.substr(0, 60) + "|" + std::to_string(seed0) + "|" + (swap ? "swap" : "");
+    if (!f || fread(key, 1, 96, f) != 96 || want.substr(0, 95) != key) { fprintf(stderr, "%s: not there, or other games (%s)\n", path.c_str(), key); return 1; }
+    while (k < deals * 4 && fread(x, 8, 2, f) == 2) R[i][k++] = {x[0], (int)x[1]}; fclose(f);
+    if (k < deals * 4) { fprintf(stderr, "%s: only %d games\n", path.c_str(), k); return 1; } done[i] = 1;
+  }
   for (int t = 0; t < T; t++) th.emplace_back([&] {
     g_split = (SplitCache*)calloc(1, sizeof(SplitCache)); std::unique_ptr<Ctx> c(new Ctx); std::vector<Info> in(H.size());
-    for (int d; (d = next++) < deals; ) { const u32 seed = (u32)(seed0 + (u64)d * 2654435761ull); for (int rot = 0; rot < 4; rot++) for (size_t i = 0; i < H.size(); i++) { const auto a = std::chrono::steady_clock::now(); R[i][d * 4 + rot] = playGame(seed, rot, H[i], kind, useNet ? &on : nullptr, *c, in[i], swap); in[i].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); } }
+    for (int d; (d = next++) < deals; ) { if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > limit) break; const u32 seed = (u32)(seed0 + (u64)d * 2654435761ull); for (int rot = 0; rot < 4; rot++) for (size_t i = 0; i < H.size(); i++) { if (done[i]) continue; const auto a = std::chrono::steady_clock::now(); R[i][d * 4 + rot] = playGame(seed, rot, H[i], kind, useNet ? &on : nullptr, *c, in[i], swap); in[i].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); } full[d] = 1; }
     std::lock_guard<std::mutex> l(mu); for (size_t i = 0; i < H.size(); i++) { I[i].deals += in[i].deals; I[i].dec += in[i].dec; I[i].ms += in[i].ms; }
   });
   for (auto& t : th) t.join();
+  { int k = 0; for (int d = 0; d < deals; d++) if (full[d]) { if (k != d) for (auto& r : R) for (int q = 0; q < 4; q++) r[k * 4 + q] = r[d * 4 + q]; k++; } if (k < deals) { deals = k; for (auto& r : R) r.resize(k * 4); } if (!k) { printf("no deal finished in time\n"); return 0; } }
+  for (size_t i = 0; i < H.size(); i++) if (H[i].o.count("save")) {
+    FILE* f = fopen(H[i].o["save"].c_str(), "wb"); char key[96] = {0}; std::string want = opp.substr(0, 60) + "|" + std::to_string(seed0) + "|" + (swap ? "swap" : ""); strncpy(key, want.c_str(), 95); fwrite(key, 1, 96, f);
+    for (auto& r : R[i]) { double x[2] = {r.pts, (double)r.win}; fwrite(x, 8, 2, f); } fclose(f);
+  }
   printf("%d deals x 4 seats = %d games, opponents %s%s, %.0f s\n", deals, deals * 4, opp.c_str(), swap ? ", swap games" : "", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   auto stat = [&](const std::vector<double>& v, double& m, double& se) { m = 0; for (double x : v) m += x; m /= v.size(); double s = 0; for (double x : v) s += (x - m) * (x - m); se = std::sqrt(s / std::max<size_t>(1, v.size() - 1) / v.size()); };
   std::vector<double> base;

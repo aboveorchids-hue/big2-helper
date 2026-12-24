@@ -170,8 +170,8 @@ static inline void genLegal(const Game& g, int p, List& L) {
   if (g.first) { int k = 0; for (int i = 0; i < L.n; i++) if (L.a[i].set & 1) L.a[k++] = L.a[i]; L.n = k; }
   if (dingDa(g, p)) { int top = highBit(H), k = 0; for (int i = 0; i < L.n; i++) if (L.a[i].type != T_SINGLE || L.a[i].key == top) L.a[k++] = L.a[i]; L.n = k; }
 }
-static inline void applyMove(Game& g, const Combo& c) {
-  const int p = g.cur;
+// what everyone sees of play c by seat p (the hands aside), and whose turn it is after it
+static inline void noteMove(Game& g, int p, const Combo& c) {
   if (c.type == T_PASS) {
     g.passed |= 1 << p;
     const Combo& t = g.last;
@@ -180,16 +180,23 @@ static inline void applyMove(Game& g, const Combo& c) {
     else if (t.type == T_STRAIGHT) { if (t.key < g.pStraight[p]) g.pStraight[p] = t.key; }
     else if (t.type == T_FULL) { if (t.key < g.pFull[p]) g.pFull[p] = t.key; }
   } else {
-    g.hand[p] &= ~c.set; g.played |= c.set; g.by[p] |= c.set;
+    g.played |= c.set; g.by[p] |= c.set;
     if (c.type == T_SINGLE) g.singles[p] |= 1 << (c.key >> 2); else if (c.type == T_PAIR) g.pairs[p] |= 1 << (c.key >> 2); else g.fives[p]++;
     g.last = c; g.lastP = (i8)p; g.first = false;
-    if (!g.hand[p]) { g.winner = (i8)p; g.finalPlay = c; return; }
   }
+}
+static inline void nextTurn(Game& g, int p) {
   for (int k = 1; k <= 4; k++) {
     int q = (p + k) & 3;
     if (q == g.lastP) { g.last = PASS(); g.passed = 0; g.cur = (i8)q; return; }
     if (!(g.passed >> q & 1)) { g.cur = (i8)q; return; }
   }
+}
+static inline void applyMove(Game& g, const Combo& c) {
+  const int p = g.cur;
+  noteMove(g, p, c);
+  if (c.type != T_PASS) { g.hand[p] &= ~c.set; if (!g.hand[p]) { g.winner = (i8)p; g.finalPlay = c; return; } }
+  nextTurn(g, p);
 }
 
 // ---- scoring (算分方式) ----
