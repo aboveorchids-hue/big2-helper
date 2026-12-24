@@ -40,7 +40,7 @@
   const hi = (s) => { let x = 0; for (let r = 8; r < 13; r++) x |= s[r] << (4 * (r - 8)); return x; };
   const setOf = (ids) => { const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; for (const c of ids || []) s[c >> 2] |= 1 << (c & 3); return s; };
 
-  const SEARCH = { temp: 2, slip: 0.15, beta: 1, chains: 8, burn: 60, thin: 8, stop: 0 };
+  const SEARCH = { temp: 2, slip: 0.15, beta: 1, habit: 0.5, hslip: 0.2, chains: 8, burn: 60, thin: 8, stop: 0, ev: true, bonus: 0 };
   // the position the following calls are about: { my: your cards (ids), counts: cards each seat has (0 you, 1 next to play,
   // 2, 3), swap: a swap game, last: the play to beat { type, key, set } or null when you lead, lastP: whose, passed: seats out
   // of this round, first: the opening play, played: cards known to be gone (ids), events: [{ s: seat, c: cards (ids; none:
@@ -54,7 +54,8 @@
     x[11] = P.last ? P.lastP : -1; x[12] = (P.last ? P.passed : []).reduce((a, q) => a | 1 << q, 0); x[13] = P.first ? 1 : 0;
     x[14] = lo(gone); x[15] = hi(gone); x[16] = ev.length;
     ev.forEach((e, i) => { const s = setOf(e.c), a = 17 + 4 * i; x[a] = e.s; x[a + 1] = lo(s); x[a + 2] = hi(s); x[a + 3] = e.n; });
-    return E.position(seed | 0, o.temp, o.slip, o.beta, o.chains, o.burn, o.thin, o.stop);
+    E.aim(o.ev ? 1 : 0, o.bonus);
+    return E.position(seed | 0, o.temp, o.slip, o.beta, o.habit, o.hslip, o.chains, o.burn, o.thin, o.stop);
   }
   // the plays to compare (as engine.js makes them); returns what the network thinks of each at once: { pts, win }
   function plays(C) {
@@ -65,13 +66,25 @@
   }
   // `count` more deals for the plays still in (alive[i]); returns per play its points deal by deal and how often you went
   // out first
-  function run(count, alive) {
+  function go(f, count, alive) {
     let a = 0, b = 0; alive.forEach((on, i) => { if (on) { if (i < 32) a |= 1 << i; else b |= 1 << (i - 32); } });
-    const n = E.run(count, a, b), y = io(), v = new Float32Array(E.memory.buffer, A.vals, A.max * alive.length);
+    const n = f(count, a, b), y = io(), v = new Float32Array(E.memory.buffer, A.vals, A.max * alive.length);
     return { n, wins: alive.map((on, i) => (on ? y[i] : 0)), vals: alive.map((on, i) => (on ? v.slice(i * A.max, i * A.max + n) : null)) };
   }
 
-  const api = { load, make, position, plays, run, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
+  const run = (count, alive) => go(E.run, count, alive);
+  // a swap game before the first play: your 13 cards (ids) and the ways of swapping to compare (ids given, each); swaps
+  // plays `count` more tables for those still in, as run does for plays
+  function swapSet(my, gaves, seed, opt) {
+    const o = Object.assign({}, SEARCH, opt || {}), x = io(), m = setOf(my);
+    x[0] = lo(m); x[1] = hi(m); x[2] = gaves.length;
+    gaves.forEach((g, i) => { const s = setOf(g); x[3 + 2 * i] = lo(s); x[4 + 2 * i] = hi(s); });
+    E.aim(o.ev ? 1 : 0, o.bonus);
+    return E.swapSet(seed | 0, o.habit);
+  }
+  const swaps = (count, alive) => go(E.swaps, count, alive);
+
+  const api = { load, make, position, plays, run, swapSet, swaps, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.B2NN = api;
 })(typeof self !== "undefined" ? self : this);

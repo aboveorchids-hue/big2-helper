@@ -57,20 +57,7 @@ static int netPick(const Net& N, const Game& g, int p, Work& w, int n, Rng& r, d
 static void fillFeats(const Game& g, int p, const Combo& m, Sample& s) {
   int n = stateFeats(g, p, s.f); n += handFeats(g.hand[p] & ~m.set, s.f + n); n += playFeats(g, p, m, s.f + n); s.n = (u16)n;
 }
-// a swap before the first play: everyone gives up to 3 cards (mostly loose low ones), they are shuffled and dealt back
-static void randomSwap(u64* h, Rng& r) {
-  u64 gave[4]; u8 pool[12]; int n = 0;
-  for (int q = 0; q < 4; q++) {
-    const double u = r.uni();
-    if (u < 0.15) gave[q] = 0;
-    else if (u < 0.75) gave[q] = autoSwap(h[q]);
-    else gave[q] = autoSwap(h[q], 4 + r.below(6), 1 + r.below(3));
-    for (u64 x = gave[q]; x; x &= x - 1) pool[n++] = (u8)lowBit(x);
-  }
-  for (int i = n - 1; i > 0; i--) { int j = r.below(i + 1); u8 t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
-  int k = 0;
-  for (int q = 0; q < 4; q++) { const int c = pc64(gave[q]); h[q] &= ~gave[q]; for (int i = 0; i < c; i++) h[q] |= 1ull << pool[k++]; }
-}
+static void randomSwap(u64* h, Rng& r) { u64 gave[4]; for (int q = 0; q < 4; q++) gave[q] = othersSwap(h[q], r); swapCards(h, gave, r); }
 
 static void trainGame(const Net& N, Rng& r, Work& w, std::vector<Sample>& out) {
   u64 h[4]; dealHands(r.next(), h);

@@ -12,13 +12,17 @@
 
 // the network's own play for seat p (its best, or with temp > 0 one of the near best at random)
 struct Scratch { Combo C[MAXC]; float out[2 * MAXC]; };
-static Combo netMove(const Net& N, const Game& g, int p, Scratch& w, Rng& r, double temp) {
+// what a play is worth for an aim (see SearchOpt), from the network's two results
+static inline double worth(const float* out, int ev, double bonus) { return !ev ? out[1] : bonus ? out[0] + bonus / (1 + B2_EXP(-(double)out[1])) : out[0]; }
+static Combo netMove(const Net& N, const Game& g, int p, Scratch& w, Rng& r, double temp, int ev = 1, double bonus = 0) {
   int n = fastCands(g, p, w.C); Combo o;
   if (obviousC(g, p, w.C, n, o)) return o;
   if (g.last.type != T_PASS) w.C[n++] = PASS();
   if (n == 1) return w.C[0];
   netPlays(N, g, p, w.C, n, w.out);
-  int b = 0; for (int i = 1; i < n; i++) if (w.out[2 * i] > w.out[2 * b]) b = i;
+  int b = 0;
+  if (!ev || bonus) { double v = worth(w.out, ev, bonus); for (int i = 1; i < n; i++) { const double x = worth(w.out + 2 * i, ev, bonus); if (x > v) { v = x; b = i; } } return w.C[b]; }
+  for (int i = 1; i < n; i++) if (w.out[2 * i] > w.out[2 * b]) b = i;
   if (temp <= 0) return w.C[b];
   double t = 0; double e[MAXC]; for (int i = 0; i < n; i++) t += e[i] = B2_EXP((w.out[2 * i] - w.out[2 * b]) / temp);
   double x = r.uni() * t; for (int i = 0; i < n; i++) { x -= e[i]; if (x <= 0) return w.C[i]; }
@@ -30,6 +34,7 @@ struct SearchOpt {
   double slip = 0.15;     // the chance of a play for no reason the network can see
   double beta = 1.0;      // how far to trust what their plays say (0: not at all, every deal as likely)
   double oppTemp = 0;     // the others' plays in the simulated games: the network's best (0) or one of the near best
+  int ev = 1; double bonus = 0;   // your aim: points, with so many more for going out first; or (ev 0) going out first
   int stop = 0;           // > 0: a simulated game ends at your stop-th choice after this play, worth what the network says then
   double habit = 0;       // how likely, before anything is seen, one of the others is a player of habits
   double hslip = 0.2;     // the chance that such a player does something else for once
@@ -59,7 +64,7 @@ static double explain(Search& S, int q, u64 H, const Habit* hb) {
     else {
       if (t.last.type != T_PASS) S.w.C[n++] = PASS();
       if (n == 1) p = 1;
-      else if (hb) { genLegal(t, q, S.L); const Combo c = habitChoice(t, q, S.L, *hb); p = c.type == m.type && countsKey(c.set) == countsKey(m.set) ? 1 : 0; }
+      else if (hb) { S.L.n = fastCands(t, q, S.L.a); const Combo c = habitChoice(t, q, S.L, *hb); p = c.type == m.type && countsKey(c.set) == countsKey(m.set) ? 1 : 0; }
       else {
         netPlays(S.N, t, q, S.w.C, n, S.w.out); S.evals += n;
         const u64 mk = countsKey(m.set); int at = -1; double b = -1e9, z = 0;
@@ -147,8 +152,13 @@ static double playOutNet(Search& S, Game& x) {
       applyMove(x, S.w.C[b]); continue;
     }
     const int q = x.cur;
-    if (q != S.me && S.cc >= 0 && S.who[S.cc][q]) applyMove(x, habitMove(x, q, S.L, S.hab[S.cc][q]));
-    else applyMove(x, netMove(S.N, x, q, S.w, S.r, q == S.me ? 0 : S.o.oppTemp));
+    if (q != S.me && S.cc >= 0 && S.who[S.cc][q]) {
+      S.L.n = fastCands(x, q, S.L.a); Combo c;
+      if (!obviousC(x, q, S.L.a, S.L.n, c)) c = habitChoice(x, q, S.L, S.hab[S.cc][q]);
+      applyMove(x, c);
+    }
+    else if (q == S.me) applyMove(x, netMove(S.N, x, q, S.w, S.r, 0, S.o.ev, S.o.bonus));
+    else applyMove(x, netMove(S.N, x, q, S.w, S.r, S.o.oppTemp));
   }
   return pointsFor(x, S.me);
 }

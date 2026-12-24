@@ -255,7 +255,7 @@ static inline void netPlays(const Net& N, const Game& g, int p, const Combo* C, 
   for (int i = 0; i < n; i++) {
     __builtin_memcpy(acc, base, sizeof(float) * N.w1);
     // your hand less the cards played
-    u16 less[24]; int nl = 0, k = 0;
+    u16 less[32]; int nl = 0, k = 0;
     for (u64 x = C[i].set; x; x &= x - 1) less[nl++] = (u16)(F_HC + lowBit(x));
     for (u64 x = C[i].set; x; ) {
       const int r = lowBit(x) >> 2, k0 = cnt4(H, r), k1 = k0 - cnt4(C[i].set, r); x &= ~(15ull << (4 * r));

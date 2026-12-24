@@ -104,12 +104,7 @@ static Combo heroMove(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info
   PimcOut r = choosePIMC(g, 0, L, pol); info.deals += r.deals; info.dec++;
   return preferKeep(g.hand[0], r.st, r.card, h.num("close", 2));
 }
-static void swapHands(u64* h, u32 seed, u64 mine, bool useMine) {
-  Rng r(seed); u64 gave[4]; u8 pool[12]; int n = 0;
-  for (int q = 0; q < 4; q++) { gave[q] = q == 0 && useMine ? mine : autoSwap(h[q]); for (u64 x = gave[q]; x; x &= x - 1) pool[n++] = (u8)lowBit(x); }
-  for (int i = n - 1; i > 0; i--) { int j = r.below(i + 1); u8 t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
-  int k = 0; for (int q = 0; q < 4; q++) { const int c = pc64(gave[q]); h[q] &= ~gave[q]; for (int i = 0; i < c; i++) h[q] |= 1ull << pool[k++]; }
-}
+static void swapHands(u64* h, u32 seed, u64 mine, bool useMine) { Rng r(seed); u64 gave[4]; for (int q = 0; q < 4; q++) gave[q] = q == 0 && useMine ? mine : autoSwap(h[q]); swapCards(h, gave, r); }
 struct Res { double pts; int win; };
 static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppNet, Ctx& c, Info& info, bool swap) {
   u64 h0[4], hd[4]; dealHands(seed, h0); for (int q = 0; q < 4; q++) hd[q] = h0[(q + rot) & 3];
@@ -169,4 +164,5 @@ int main(int argc, char** argv) {
     if (!i) base = v; else { std::vector<double> x(deals); for (int d = 0; d < deals; d++) x[d] = v[d] - base[d]; double dm, ds; stat(x, dm, ds); printf("   vs first %+.2f ± %.2f", dm, ds); }
     printf("\n");
   }
+  return 0;
 }

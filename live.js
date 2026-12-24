@@ -398,6 +398,15 @@
       }
       return out;
     }
+    // the position for the network's search (nn.js): what everyone has played and passed on so far, in order
+    function posOf(S, g) {
+      const R = S.round, events = [];
+      for (const e of S.events) {
+        if (e.k === "pass") events.push({ s: e.s, c: null, n: 0 });
+        else if (e.k === "play" || e.k === "count") events.push({ s: e.s, c: e.c && e.c.length === e.n ? e.c.slice() : null, n: e.n });
+      }
+      return { my: S.my.slice(), counts: S.counts.slice(), swap: !!S.swap, last: R.lead ? null : { type: g.last.type, key: g.last.key, set: g.last.set }, lastP: g.lastP, passed: R.passed.slice(), first: !!R.first, played: S.played.slice(), events };
+    }
     function advise(opts) {
       opts = opts || {};
       const S = L.S, R = S.round, g = ST.position(S);
@@ -428,6 +437,13 @@
       }
       const pw = opts.passW == null ? null : opts.passW;
       const pol = { nest: opts.nest ? { depth: opts.nest, deals: 12, cand: 4 } : null, passW: pw, passMode: opts.passMode || 1, passes: pw == null ? null : passesOf(S), type: B.P_PIMC, nDet: opts.nDet || 200, adapt: opts.adapt || null, maxCand: opts.maxCand || 8, rollType: B.P_S, w: W, seed: posSeed(), ev, winBonus, noPass: !!(lz && lz.noPass && lz.L.length) };
+      // the network (nn.js) on the threads, once it is loaded: its search instead of the hand-written players' simulation
+      if (opts.pool && opts.pool.nn) {
+        const C = B.candidates(g, 0, Lsim);
+        if (g.last.type !== B.T_PASS && !pol.noPass) C.push(B.PASS());
+        const H = g.hand[0], keep = wantKeep ? (c) => c.type === B.T_PASS || B.keepPlays(H, [c], false).length > 0 : null;
+        if (C.length > 1) return opts.pool.runNN(posOf(S, g), C, { seed: pol.seed, ev, winBonus, adapt: pol.adapt, maxCand: pol.maxCand, keep, search: opts.search }).then((r0) => (r0 ? finish(r0) : null));
+      }
       // opts.pool (pool.js): the simulation on other threads; the advice then comes as a promise (null if cancelled)
       if (opts.pool) {
         const su = B.pimcSetup(g, 0, Lsim, pol);
@@ -442,14 +458,14 @@
       // the play chosen first, then the others by the aim (each over the deals it was played on)
       const val = (x) => (ev ? x.pts + winBonus * x.wins / x.n : x.wins / x.n);
       const stats = r.stats.filter((x) => x.n > 0).sort((a, b) => (a.card === r.card ? -1 : b.card === r.card ? 1 : val(b) - val(a)));
-      return { kind: stats.length > 1 ? "sim" : "only", card: r.card, stats, g, byLit, ev, winBonus, loose: lz ? { danger: lz.danger } : null, keep: !!opts.keep, freed: opts.freed || 0, kept: kept ? close : 0, risky: risky && r.card.type !== B.T_PASS, ms: r.ms, deals: r.deals, threads: r.threads || 1 };
+      return { kind: stats.length > 1 ? "sim" : "only", card: r.card, stats, g, byLit, ev, winBonus, loose: lz ? { danger: lz.danger } : null, keep: !!opts.keep, freed: opts.freed || 0, kept: kept ? close : 0, risky: risky && r.card.type !== B.T_PASS, ms: r.ms, deals: r.deals, threads: r.threads || 1, nn: !!r.nn };
       }
     }
 
     function reset() { L.S = ST.blank(); L.ring = []; L.lastO = null; L.waitCount = 0; L.seen = []; L.shows = []; L.disp = [null, null, null, null]; L.busySince = 0; L.odd = null; }
     function restore(S) { if (S && S.v === 2) { L.S = S; L.lastO = null; L.ring = []; } }
     const setSwapMode = (on) => { L.swapMode = !!on; };
-    return { process, advise, passesOf, reset, restore, recKey, turnKey, setSwapMode, swapInfo, setSwapAdvice, startSwap, get S() { return L.S; } };
+    return { process, advise, passesOf, posOf, reset, restore, recKey, turnKey, setSwapMode, swapInfo, setSwapAdvice, startSwap, get S() { return L.S; } };
   }
 
   const api = { create, agree, news };

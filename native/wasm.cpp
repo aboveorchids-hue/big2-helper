@@ -40,10 +40,12 @@ EXPORT(maxDeals) int maxDeals() { return MAXDEALS; }
 static inline u64 setAt(int i) { return (u64)(u32)g_io[i] | (u64)(u32)g_io[i + 1] << 32; }
 static inline void putSet(int i, u64 s) { g_io[i] = (int)(u32)s; g_io[i + 1] = (int)(u32)(s >> 32); }
 
+// what you are after: points (ev 1) with `bonus` more for going out first, or going out first alone (ev 0)
+EXPORT(aim) void aim(int ev, double bonus) { S->o.ev = ev; S->o.bonus = bonus; }
 // the position: io = [your cards (2), cards each seat has (4), swap game, table: type, key, cards (2), whose, who passed,
 // opening play, cards known to be gone (2), how many events, then each: seat, cards (2), how many (0: PASS)]
-EXPORT(position) int position(int seed, double temp, double slip, double beta, int chains, int burn, int thin, int stop) {
-  S->o.temp = temp; S->o.slip = slip; S->o.beta = beta; S->o.chains = chains; S->o.burn = burn; S->o.thin = thin; S->o.stop = stop; S->o.oppTemp = 0;
+EXPORT(position) int position(int seed, double temp, double slip, double beta, double habit, double hslip, int chains, int burn, int thin, int stop) {
+  S->o.temp = temp; S->o.slip = slip; S->o.beta = beta; S->o.habit = habit; S->o.hslip = hslip; S->o.chains = chains; S->o.burn = burn; S->o.thin = thin; S->o.stop = stop; S->o.oppTemp = 0;
   static Ev ev[MAXH]; int ne = g_io[16]; if (ne > MAXH) ne = MAXH;
   for (int i = 0; i < ne; i++) { const int a = 17 + 4 * i; ev[i].seat = g_io[a]; ev[i].set = setAt(a + 1); ev[i].n = g_io[a + 3]; }
   Combo t = mk(setAt(9), g_io[7], g_io[8]);
@@ -59,6 +61,33 @@ EXPORT(plays) int plays() {
   static float out[2 * MAXC]; netPlays(S->N, S->g, S->me, g_play, g_n, out);
   for (int i = 0; i < g_n; i++) { g_io[2 * i] = (int)(out[2 * i] * 1000); g_io[2 * i + 1] = (int)(1e6 / (1 + B2_EXP(-(double)out[2 * i + 1]))); }
   return g_n;
+}
+// a swap game before the first play: io = [your 13 cards (2), how many ways of swapping, each: the cards given (2)]. swaps
+// then plays `count` tables for each way still in (as run does for plays): the others' hands at random, each giving some
+// loose low cards or none, all of it shuffled and dealt back, and the hand played out by the network at every seat
+static u64 g_mine = 0, g_gave[MAXPLAY];
+EXPORT(swapSet) int swapSet(int seed, double habit) {
+  g_mine = setAt(0); g_n = g_io[2] < MAXPLAY ? g_io[2] : MAXPLAY; for (int i = 0; i < g_n; i++) g_gave[i] = setAt(3 + 2 * i);
+  S->o.habit = habit; S->o.stop = 0; S->o.oppTemp = 0; S->o.chains = 1; searchInit(*S, (u32)seed); S->nh = 0; return g_n;
+}
+EXPORT(swaps) int swaps(int count, int aliveLo, int aliveHi) {
+  if (count > MAXDEALS) count = MAXDEALS;
+  const u64 alive = (u64)(u32)aliveLo | (u64)(u32)aliveHi << 32; Rng& r = S->r;
+  for (int i = 0; i < g_n; i++) g_io[i] = 0;
+  for (int d = 0; d < count; d++) {
+    u8 k[39]; int n = 0; for (u64 x = ALL52 & ~g_mine; x; x &= x - 1) k[n++] = (u8)lowBit(x);
+    for (int i = 38; i > 0; i--) { const int j = r.below(i + 1); const u8 t = k[i]; k[i] = k[j]; k[j] = t; }
+    u64 h[4] = {g_mine, 0, 0, 0}, gave[4]; for (int i = 0; i < 39; i++) h[1 + i / 13] |= 1ull << k[i];
+    for (int q = 1; q < 4; q++) gave[q] = othersSwap(h[q], r);
+    const u32 mix = r.next(); S->cc = 0;
+    for (int q = 1; q < 4; q++) { S->who[0][q] = r.uni() < S->o.habit ? 1 : 0; if (S->who[0][q]) randomHabit(r, S->hab[0][q]); }
+    for (int i = 0; i < g_n; i++) if (alive >> i & 1) {
+      u64 x[4] = {h[0], h[1], h[2], h[3]}; gave[0] = g_gave[i]; Rng m(mix); swapCards(x, gave, m);
+      int cur = 0; for (int q = 0; q < 4; q++) if (x[q] & 1) cur = q;
+      Game g; newGame(g, x, cur, 1); g_val[i * MAXDEALS + d] = (float)playOutNet(*S, g); if (g.winner == S->me) g_io[i]++;
+    }
+  }
+  return count;
 }
 // `count` deals for the plays whose bit is set in alive (the first MAXPLAY plays; two halves): vals[play * MAXDEALS + deal]
 // = points; io[play] = times you went out first

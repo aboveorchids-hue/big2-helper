@@ -583,3 +583,15 @@ static inline u64 autoSwap(u64 H, int maxRank = 7, int k = 3) {
   while (pc64(s) > k) s &= ~(1ull << highBit(s));
   return s;
 }
+// everyone's given cards taken out, shuffled together, and as many as each gave dealt back
+static inline void swapCards(u64* h, const u64* gave, Rng& r) {
+  u8 pool[12]; int n = 0;
+  for (int q = 0; q < 4; q++) for (u64 x = gave[q]; x; x &= x - 1) pool[n++] = (u8)lowBit(x);
+  for (int i = n - 1; i > 0; i--) { const int j = r.below(i + 1); const u8 t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
+  int k = 0; for (int q = 0; q < 4; q++) { const int c = pc64(gave[q]); h[q] &= ~gave[q]; for (int i = 0; i < c; i++) h[q] |= 1ull << pool[k++]; }
+}
+// what someone may give: mostly loose low cards, more or fewer of them, now and then nothing
+static inline u64 othersSwap(u64 H, Rng& r) {
+  const double u = r.uni();
+  return u < 0.15 ? 0 : u < 0.75 ? autoSwap(H) : autoSwap(H, 4 + r.below(6), 1 + r.below(3));
+}

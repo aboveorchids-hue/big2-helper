@@ -254,7 +254,7 @@ function renderAdvice(r) {
     const t = r.stats[0];
     line = (r.winBonus ? `照這樣打，平均每局 <b>${fmtPts(t.pts)} 分</b>、先出完約 <b>${pct(t)}</b>`
       : r.ev ? `照這樣打，平均每局 <b>${fmtPts(t.pts)} 分</b>（先出完約 ${pct(t)}）` : `照這樣打，先出完約 <b>${pct(t)}</b>（平均每局 ${fmtPts(t.pts)} 分）`) +
-      `<br><span class="sub">模擬 ${t.n} 局${r.winBonus ? `・兼顧：贏一局另加 ${r.winBonus} 分來比` : ""}</span>`;
+      `<br><span class="sub">${r.nn ? "AI " : ""}模擬 ${t.n} 局${r.winBonus ? `・兼顧：贏一局另加 ${r.winBonus} 分來比` : ""}</span>`;
   }
   const warn = [];
   if (r.keep && r.kind === "sim") warn.push("神幣優先：只從出了不會多出幾手的出法（有 2 的不限）裡比");
@@ -314,15 +314,28 @@ function renderTops() {
   paint();
 }
 let adviseTimer = null;
+const LOAD_WAIT = 5000;
 // the play advice's simulation on several threads (pool.js), one fewer than the cores; null: on the page itself (a page
 // opened as a file cannot start threads)
 // (SIM.play.threads: how many, 0 = one fewer than the cores the device reports)
-let pool = null;
+let pool = null, poolReady = null;   // (poolReady: settled once the network is loaded on the threads, or could not be)
 function makePool() {
   if (pool) { try { pool.close(); } catch (e) {} pool = null; }
   const n = SIM.play.threads || B2Pool.threads();
   try { if (window.Worker && location.protocol !== "file:") pool = B2Pool.create(n, `worker.js?v=${VERSION}`); } catch (e) { pool = null; }
   log(pool ? `模擬用 ${pool.size} 個執行緒（裝置回報 ${navigator.hardwareConcurrency || "?"} 核心）` : "模擬在網頁本身算（單執行緒）");
+  poolReady = null;
+  if (pool) {
+    const p = pool, t0 = performance.now();
+    poolReady = p.loadNN().then((w) => log(`AI 載入完成（網路 ${w.join("-")}，${Math.round(performance.now() - t0)}ms）`)).catch((e) => { if (p === pool) log(`AI 載不進來，改用手寫玩家的模擬：${(e && e.message) || e}`); }).then(() => { if (p === pool) poolReady = null; });
+  }
+}
+// what went wrong with the threads: first back to the hand-written players on them, then to the page itself; false when
+// there is nothing left to fall back to
+function poolFailed(what, e) {
+  if (!pool) return false;
+  if (pool.nn) { log(`AI ${what}出錯，改用手寫玩家的模擬：${(e && e.message) || e}`); pool.dropNN(); return true; }
+  log(`多執行緒${what}出錯，改用單執行緒：${(e && e.message) || e}`); try { pool.close(); } catch (x) {} pool = null; return true;
 }
 // The advice stays for the whole turn: a later reading of the same turn (a PASS sign or a count showing up) does not
 // change it; only a different hand or a different play to beat does.
@@ -342,10 +355,11 @@ function adviseSoon() {
   if (pool) pool.cancel();
   adviseTimer = setTimeout(() => {
     if (live.recKey() !== key) return;
+    // (the network still loading: a moment's wait for it, no more than LOAD_WAIT)
+    if (poolReady) { Promise.race([poolReady, new Promise((f) => setTimeout(f, LOAD_WAIT))]).then(() => { poolReady = null; if (live.recKey() === key) adviseSoon(); }); return; }
     const a0 = performance.now();
     const fail = (e) => {
-      // the threads failed: from now on the simulation runs on the page itself
-      if (pool) { log(`多執行緒模擬出錯，改用單執行緒：${(e && e.message) || e}`); try { pool.close(); } catch (x) {} pool = null; shownTurn = null; adviseSoon(); return; }
+      if (poolFailed("模擬", e)) { shownTurn = null; adviseSoon(); return; }
       log("計算出錯：" + ((e && e.message) || e)); setState("計算出錯", "bad");
     };
     let out;
@@ -503,13 +517,14 @@ function swapAdviseSoon() {
   swapTimer = setTimeout(() => {
     const w2 = live.swapInfo();
     if (!w2 || w2.phase !== "choose" || w2.hand0.join(",") !== key) return;
+    if (poolReady) { Promise.race([poolReady, new Promise((f) => setTimeout(f, LOAD_WAIT))]).then(() => { poolReady = null; swapAdviseSoon(); }); return; }
     const o = { W: B2_MODELS.W, budget: SIM.swap.budget, adapt: SIM.swap, aim: swapAim(aim) };
     const fail = (e) => {
-      if (pool) { log(`多執行緒換牌模擬出錯，改用單執行緒：${(e && e.message) || e}`); try { pool.close(); } catch (x) {} pool = null; swapShown = null; swapAdviseSoon(); return; }
+      if (poolFailed("換牌模擬", e)) { swapShown = null; swapAdviseSoon(); return; }
       log("換牌建議出錯：" + ((e && e.message) || e));
     };
     let out;
-    try { out = pool ? pool.runSwap(w2.hand0, o) : B2Swap.advise(w2.hand0, o); } catch (e) { fail(e); return; }
+    try { out = pool ? (pool.nn ? pool.runSwapNN(w2.hand0, o) : pool.runSwap(w2.hand0, o)) : B2Swap.advise(w2.hand0, o); } catch (e) { fail(e); return; }
     Promise.resolve(out).then((r) => {
       const w3 = live.swapInfo();
       if (!r || !w3 || w3.phase !== "choose" || w3.hand0.join(",") !== key) return;
