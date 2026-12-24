@@ -73,6 +73,7 @@ static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& in
   std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return qv[a] > qv[b]; });
   const int K = std::min(n, (int)h.num("cand", 8)); const double gap = h.num("gap", 1e9);
   std::vector<Combo> P; std::vector<double> Q; for (int i = 0; i < K; i++) if (!i || qv[ord[i]] > qv[ord[0]] - gap) { P.push_back(C[ord[i]]); Q.push_back(qv[ord[i]]); }
+  if (h.o.count("suits")) for (size_t i = 0; i < P.size(); i++) if (P[i].type != T_PASS) { float v[2] = {0, 0}; const Combo b = bestSuits(S.N, g, 0, P[i], v, about(S)); if (!same(b, P[i])) { P[i] = b; if (S.o.ev && !S.o.bonus) Q[i] = v[0]; } }   // (each in the suits the network likes best, as on the page)
   const int m = (int)P.size(), mx = (int)h.num("deals", 200), mn = std::min(mx, (int)h.num("min", 100)), batch = (int)h.num("batch", 50); const double z = h.num("z", 2.5), prior = h.num("prior", 60);
   if (m == 1 || mx <= 0) return P[0];
   std::vector<std::vector<float>> V(m); std::vector<double> sum(m, 0); std::vector<char> alive(m, 1); int d = 0;
@@ -132,6 +133,14 @@ static Combo heroMove(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info
   return preferKeep(g.hand[0], r.st, r.card, h.num("close", 2));
 }
 static void swapHands(u64* h, u32 seed, u64 mine, bool useMine) { Rng r(seed); u64 gave[4]; for (int q = 0; q < 4; q++) gave[q] = q == 0 && useMine ? mine : autoSwap(h[q]); swapCards(h, gave, r); }
+// the hand is over: what it says about the three, into c.mem
+static void learnHand(const Hero& h, const Game& g, Ctx& c, u32 seed) {
+  Search& S = *c.S; int count[4]; for (int q = 0; q < 4; q++) count[q] = std::max(1, cnt(g, q)); const u64 mine = g.hand[0] ? g.hand[0] : 0;
+  netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); S.me = 0; searchPrep(S, mine, count, c.ev.data(), (int)c.ev.size(), g.swap, PASS(), -1, 0, false, g.played);
+  searchInit(S, seed); S.mem = c.mem; S.people = c.people; S.o.recall = h.num("recall", 0.85); S.o.habit = h.num("habit", 0); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 400); S.o.gap = (int)h.num("lgap", 100);
+  if (h.num("cards", 0) > 0) { searchKnow(S); FitSeen e; for (int q = 1; q < 4; q++) { fitLearn(S, q, &g.hand[q], 1, S.post[q], e); fitAdd(c.mem->fit[q], e); } }   // (cards=1: their weights only, told what they held: quick)
+  else { static thread_local Learned got; searchLearn(S, got, 48); memoryAdd(*c.mem, c.people, got, S.o.turn); }
+}
 struct Res { double pts; int win; };
 static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppNet, Ctx& c, Info& info, bool swap, const Opp* same3 = nullptr) {
   u64 h0[4], hd[4]; dealHands(seed, h0); for (int q = 0; q < 4; q++) hd[q] = h0[(q + rot) & 3];
@@ -152,13 +161,7 @@ static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppN
     c.ev.push_back({p, m.set, pc64(m.set)});
     applyMove(g, m);
   }
-  if (c.mem) {   // (the hand is over: what it says about the three)
-    Search& S = *c.S; int count[4]; for (int q = 0; q < 4; q++) count[q] = std::max(1, cnt(g, q)); const u64 mine = g.hand[0] ? g.hand[0] : 0;
-    netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); S.me = 0; searchPrep(S, mine, count, c.ev.data(), (int)c.ev.size(), g.swap, PASS(), -1, 0, false, g.played);
-    searchInit(S, seed + rot); S.mem = c.mem; S.people = c.people; S.o.recall = h.num("recall", 0.85); S.o.habit = h.num("habit", 0); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 400); S.o.gap = (int)h.num("lgap", 100);
-    if (h.num("cards", 0) > 0) { searchKnow(S); FitSeen e; for (int q = 1; q < 4; q++) { fitLearn(S, q, &g.hand[q], 1, S.post[q], e); fitAdd(c.mem->fit[q], e); } }   // (cards=1: their weights only, told what they held: quick)
-    else { static thread_local Learned got; searchLearn(S, got, 48); memoryAdd(*c.mem, c.people, got, S.o.turn); }
-  }
+  if (c.mem) learnHand(h, g, c, seed + rot);
   return {pointsFor(g, 0), g.winner == 0};
 }
 int main(int argc, char** argv) {

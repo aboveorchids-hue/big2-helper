@@ -8,6 +8,8 @@
 // hold after playing as they did (a chain that starts from the real hands, so each deal is as likely as it should be),
 // the game played out with the real opponents' ways and the network for you.
 // test: the average worth of what each advice picks, against the network's own first choice.
+//   bench duel <tables> later=<net> opp=<net> [hands=12] [share=0.6] [deals=400] [kinds=0123] <advice> <advice> ...
+//   (advices against each other where they pick different plays: much less luck than whole games, see below; env TIME)
 // hist=8 (make): each table's three have played so many hands with you before, and what the search learned from them (with
 // fit=, recall=, lburn=, lgap= as in match.cpp) is kept with the positions, for an advice with memory=1. UNKNOWN=1 (both):
 // the search does not know of the kinds saver and bully, so they stay strangers.
@@ -27,7 +29,12 @@ static double probOf(const Game& g, int q, const Combo& m, Table& T, Scratch& w,
     netPlays(T.N, g, q, w.C, n, w.out); double b = -1e9, z = 0, p = 0; for (int i = 0; i < n; i++) b = std::max(b, (double)w.out[2 * i]);
     for (int i = 0; i < n; i++) { const double e = std::exp((w.out[2 * i] - b) / T.temp); z += e; if (is(w.C[i])) p += e; } return p / z;
   }
-  if (T.o[q].kind == O_SAVER || T.o[q].kind == O_BULLY) { const Combo c = oppMove(g, q, T.o[q], L); return is(c) ? 0.97 : 0.03 / 6; }
+  if (T.o[q].kind == O_NOISY) {
+    genLegal(g, q, L); if (!L.n) return m.type == T_PASS ? 1 : 0; const int nH = cnt(g, q); for (int i = 0; i < L.n; i++) if (sizeOf(L.a[i]) == nH) return is(L.a[i]) ? 1 : 0;
+    int n; { Combo C[MAXC]; n = candidates(g.hand[q], L, C, MAXC - 1) + (g.last.type == T_PASS ? 0 : 1); } if (n < 2) return is(topS(g, q, L, W0, 0)) ? 1 : 0;
+    const int k = std::min(3, n); double p = 0; for (int i = 0; i < k; i++) if (is(topS(g, q, L, W0, i))) p += (i ? 0 : 0.75) + 0.25 / k; return p;
+  }
+  if (T.o[q].kind != O_STYLE) { const Combo c = oppMove(g, q, T.o[q], L); return is(c) ? 0.97 : 0.03 / 6; }
   const Style& s = T.o[q].st; genLegal(g, q, L); if (!L.n) return m.type == T_PASS ? 1 : 0;
   const int nH = cnt(g, q); for (int i = 0; i < L.n; i++) if (sizeOf(L.a[i]) == nH) return is(L.a[i]) ? 1 : 0;
   const bool lead = g.last.type == T_PASS; if (lead && L.n == 1) return is(L.a[0]) ? 1 : 0;
@@ -96,7 +103,96 @@ static void makePart(int id, int T, int want, const Hero& me, const Hero& on, in
     }
   }
 }
+// ---- duel: advices against each other, looked at only where they pick different plays ----
+// Tables of three players of a kind, so many hands each with you, every advice learning of them as it goes. At some of your
+// choices each advice is asked; where they differ, their plays are played out on the same deals (the others' hands drawn as
+// `make` does, their real ways, the network `later` for you). The gain a decision times your choices a game is about what
+// whole games would show, with a small part of the luck.
+struct Tell { int table, kind, hand; std::vector<float> d; std::vector<char> other; };
+static std::string learnKey(const Hero& h) { std::string k; for (const char* x : {"net", "fit", "habit", "recall", "lburn", "lgap"}) { auto i = h.o.find(x); k += (i == h.o.end() ? "" : i->second) + "|"; } return k; }
+static void duelTable(int t, u32 seed, const std::vector<Hero>& H, const Hero& later, const Hero& on, int hands, double share, int deals, const std::string& kinds, Ctx& c, Search& LS, std::vector<std::unique_ptr<Memory>>& mem, const std::vector<int>& group, const std::vector<const Hero*>& learner, std::vector<Tell>& out, std::vector<Info>& in, long& ch, long& gm) {
+  Rng r(seed * 7919u + (u32)t * 104729u); const int kind = kinds[t % kinds.size()] - '0'; Table tb; netBind(tb.N, on.net.m.get(), on.net.nin, on.net.w1, on.net.w2, on.net.w3); tb.temp = kind == 2 ? 3 + 4 * r.uni() : 0.5 + 1.5 * r.uni();
+  i8 fw[4] = {0, 0, 0, 0}; Habit fh[4];
+  for (int q = 1; q < 4; q++) {
+    const int z = r.below(3), e = r.below(5); tb.net[q] = kind == 0 || (kind == 2 && !z); static const int easy[5] = {O_SMART, O_S, O_NOISY, O_GREEDY, O_RULE};
+    tb.o[q] = makeOpp(kind == 3 ? easy[e] : kind == 2 ? (z == 1 ? O_SAVER : O_BULLY) : O_STYLE, q, r.next()); fw[q] = !tb.net[q]; fh[q] = tb.o[q].st.h;
+    if (kind == 3) { fh[q].kind = e == 0 ? H_SMART : e < 3 ? H_S : e == 3 ? H_GREEDY : H_RULE; fh[q].sp = SmartParams(); for (int k = 0; k < NF; k++) fh[q].w[k] = W0[k]; }
+  }
+  Net LN; netBind(LN, later.net.m.get(), later.net.nin, later.net.w1, later.net.w2, later.net.w3); for (auto& m : mem) memoryClear(*m);
+  for (int hand = 0; hand < hands; hand++) {
+    u64 h[4]; dealHands(r.next(), h); const bool sw = r.below(2); if (sw) swapHands(h, r.next(), 0, false);
+    int cur = 0; for (int q = 0; q < 4; q++) if (h[q] & 1) cur = q; Game g; newGame(g, h, cur, sw); std::vector<Seen> hist; c.ev.clear();
+    LS.N = LN; LS.me = 0; searchInit(LS, 1); LS.o.fit = later.num("fit", 0); LS.o.habit = later.num("habit", 0); LS.mem = mem.back().get(); const float* off = about(LS);
+    for (int k = 0; k < 400 && g.winner < 0; k++) {
+      const int p = g.cur; Combo m;
+      if (p) { m = moveOf(g, p, tb, c, r); hist.push_back({g, m, 0}); }
+      else {
+        Combo C[MAXC], ob; const int n = fastCands(g, 0, C);
+        if (!obviousC(g, 0, C, n, ob) && n + (g.last.type != T_PASS) > 1) {
+          ch++; const bool take = r.uni() < share; const u32 s1 = r.next();
+          if (take) {
+            std::vector<Combo> D; std::vector<int> at(H.size()); c.fixWho = fw; c.fixHab = fh;
+            c.passes.clear(); { Combo last = PASS(); for (const Ev& e : c.ev) if (e.n) classify(e.set, last); else if (e.seat) c.passes.push_back({e.seat, last}); }
+            for (size_t a = 0; a < H.size(); a++) {
+              c.mem = group[a] >= 0 ? mem[group[a]].get() : nullptr; const auto t0 = std::chrono::steady_clock::now(); const Combo x = heroMove(H[a], g, c, s1, in[a]); in[a].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+              int j = -1; for (int i = 0; i < (int)D.size(); i++) if (same(D[i], x)) j = i; if (j < 0) { j = (int)D.size(); D.push_back(x); } at[a] = j;
+            }
+            Tell T; T.table = t; T.kind = kind; T.hand = hand; T.d.assign(H.size(), 0); T.other.assign(H.size(), 0);
+            if (D.size() > 1) {
+              std::vector<double> V(D.size(), 0); std::vector<Seen> hs = hist; u64 later4[4] = {0, 0, 0, 0}; for (int i = (int)hs.size() - 1; i >= 0; i--) { const int q = hs[i].g.cur; later4[q] |= hs[i].m.set; hs[i].later = later4[q]; }
+              Rng r2(s1 ^ 0x9e3779b9u); Scratch& w = c.S->w; const Table keep = tb;
+              auto lik = [&](int q, u64 X) { double s = 0; for (auto& e : hs) if (e.g.cur == q) { Game y = e.g; y.hand[q] = X | e.later; const double pr = probOf(y, q, e.m, tb, w, c.L); if (pr <= 0) return -1e18; s += std::log(pr); } return s; };
+              u64 X[4]; double lw[4]; for (int q = 1; q < 4; q++) { X[q] = g.hand[q]; lw[q] = lik(q, X[q]); }
+              for (int d = 0; d < deals; d++) {
+                for (int z = 0; z < 5; z++) {
+                  const int a = 1 + r2.below(3), b = 1 + (a - 1 + 1 + r2.below(2)) % 3; if (!X[a] || !X[b]) continue;
+                  const int u = r2.below(10); int kk = std::min({u < 6 ? 1 : u < 9 ? 2 : 3, pc64(X[a]), pc64(X[b])}); u64 xa = 0, xb = 0;
+                  for (int i = 0; i < kk; i++) { u64 y = X[a] & ~xa; for (int j = r2.below(pc64(y)); j > 0; j--) y &= y - 1; xa |= y & -y; y = X[b] & ~xb; for (int j = r2.below(pc64(y)); j > 0; j--) y &= y - 1; xb |= y & -y; }
+                  const u64 na = (X[a] & ~xa) | xb, nb = (X[b] & ~xb) | xa; const double lu = std::log((r2.next() + 1.0) / 4294967297.0), la = lik(a, na);
+                  if (la - lw[a] - lw[b] < lu) continue; const double lb = lik(b, nb); if (la + lb - lw[a] - lw[b] < lu) continue;
+                  X[a] = na; X[b] = nb; lw[a] = la; lw[b] = lb;
+                }
+                Game base = g; for (int q = 1; q < 4; q++) base.hand[q] = X[q]; const u32 rs = r2.next();
+                for (size_t i = 0; i < D.size(); i++) { Game x = base; applyMove(x, D[i]); Rng rr(rs); for (int q = 1; q < 4; q++) tb.o[q].r = Rng(rs + q); for (int k2 = 0; k2 < 400 && x.winner < 0; k2++) applyMove(x, x.cur ? moveOf(x, x.cur, tb, c, rr) : netMove(LN, x, 0, w, rr, 0, 1, 0, off)); V[i] += pointsFor(x, 0) / deals; }
+              }
+              tb = keep; for (size_t a = 1; a < H.size(); a++) { T.d[a] = (float)(V[at[a]] - V[at[0]]); T.other[a] = at[a] != at[0]; }
+            }
+            out.push_back(T);
+          }
+        }
+        m = netMove(LN, g, 0, c.S->w, r, 0.7, 1, 0, off);
+      }
+      c.ev.push_back({p, m.set, pc64(m.set)}); applyMove(g, m);
+    }
+    gm++; if (hand + 1 < hands) for (size_t i = 0; i < mem.size(); i++) { c.mem = mem[i].get(); learnHand(*learner[i], g, c, r.next()); }
+  }
+}
+static int duel(int argc, char** argv) {
+  std::vector<Hero> H; std::map<std::string, std::string> a; for (int i = 3; i < argc; i++) { std::string s = argv[i]; const size_t e = s.find('='), c = s.find(':'); if (e != std::string::npos && (c == std::string::npos || e < c)) a[s.substr(0, e)] = s.substr(e + 1); else H.push_back(parse(s)); }
+  const int tables = atoi(argv[2]), hands = a.count("hands") ? atoi(a["hands"].c_str()) : 12, deals = a.count("deals") ? atoi(a["deals"].c_str()) : 400; const double share = a.count("share") ? atof(a["share"].c_str()) : 0.6, limit = getenv("TIME") ? atof(getenv("TIME")) : 1e18; const std::string kinds = a.count("kinds") ? a["kinds"] : "0123"; const u32 seed = getenv("SEED") ? atoi(getenv("SEED")) : 1;
+  const Hero later = parse("nn:net=" + a["later"] + ",fit=0.2,habit=0.5"), on = parse("nn:net=" + a["opp"]);
+  std::vector<const Hero*> learner; std::vector<int> group(H.size(), -1); for (size_t i = 0; i < H.size(); i++) if (H[i].num("memory", 0) > 0) { for (size_t j = 0; j < learner.size(); j++) if (learnKey(*learner[j]) == learnKey(H[i])) group[i] = (int)j; if (group[i] < 0) { group[i] = (int)learner.size(); learner.push_back(&H[i]); } }
+  { int j = -1; for (size_t i = 0; i < learner.size(); i++) if (learnKey(*learner[i]) == learnKey(later)) j = (int)i; if (j >= 0) { std::swap(learner[j], learner.back()); const int e = (int)learner.size() - 1; for (int& g : group) g = g == j ? e : g == e ? j : g; } else learner.push_back(&later); }   // (the last: the one for your later plays)
+  const int T = getenv("JOBS") ? atoi(getenv("JOBS")) : (int)std::thread::hardware_concurrency(); std::vector<std::thread> th; std::atomic<int> next{0}; std::mutex mu; std::vector<Tell> all; std::vector<Info> I(H.size()); long ch = 0, gm = 0; const auto t0 = std::chrono::steady_clock::now();
+  for (int k = 0; k < T; k++) th.emplace_back([&] {
+    g_split = (SplitCache*)calloc(1, sizeof(SplitCache)); g_known = getenv("UNKNOWN") != 0; std::unique_ptr<Ctx> c(new Ctx); std::unique_ptr<Search> LS(new Search); std::vector<std::unique_ptr<Memory>> mem; for (size_t i = 0; i < learner.size(); i++) mem.emplace_back(new Memory); std::vector<Info> in(H.size()); std::vector<Tell> out; long c1 = 0, g1 = 0;
+    for (int t; (t = next++) < tables && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < limit; ) duelTable(t, seed, H, later, on, hands, share, deals, kinds, *c, *LS, mem, group, learner, out, in, c1, g1);
+    std::lock_guard<std::mutex> l(mu); all.insert(all.end(), out.begin(), out.end()); for (size_t i = 0; i < H.size(); i++) { I[i].deals += in[i].deals; I[i].dec += in[i].dec; I[i].ms += in[i].ms; } ch += c1; gm += g1;
+  });
+  for (auto& t : th) t.join();
+  const double per = (double)ch / std::max(1l, gm); printf("%zu choices at %d tables, %.2f choices a game, %.0f s; gain over the first in points a game (what it gains a choice x that)\n", all.size(), std::min(tables, next.load()), per, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  auto line = [&](size_t a, auto use) { std::map<int, std::pair<double, int>> by; long n = 0; double m = 0; for (auto& x : all) if (use(x)) { auto& b = by[x.table]; b.first += x.d[a]; b.second++; m += x.d[a]; n++; } if (!n) return std::string("-"); m /= n; double s = 0; for (auto& b : by) { const double e = b.second.first - m * b.second.second; s += e * e; } char t[64]; snprintf(t, 64, "%+.3f±%.3f", m * per, std::sqrt(s) / n * per); return std::string(t); };
+  for (size_t a = 0; a < H.size(); a++) {
+    std::string nm = H[a].spec; for (size_t q; (q = nm.find("/tmp/")) != std::string::npos; ) { const size_t e = nm.find_last_of('/', nm.find(',', q)); nm = nm.substr(0, q) + nm.substr(e + 1); }
+    long df = 0; for (auto& x : all) df += x.other[a];
+    printf("%-78s %s  other %.1f%%  %.0f ms, %.0f deals", nm.c_str(), a ? line(a, [](const Tell&) { return true; }).c_str() : "(first)", 100.0 * df / std::max<size_t>(1, all.size()), I[a].ms / std::max<size_t>(1, all.size()), I[a].dec ? (double)I[a].deals / I[a].dec : 0);
+    if (a) { const char* kn[4] = {"networks", "habits", "strangers", "simple"}; printf("\n    "); for (int k = 0; k < 4; k++) if (kinds.find((char)('0' + k)) != std::string::npos) printf("%s %s  ", kn[k], line(a, [&](const Tell& x) { return x.kind == k; }).c_str()); printf("| hand 1 %s, 2-4 %s, 5-8 %s, 9 on %s", line(a, [](const Tell& x) { return x.hand == 0; }).c_str(), line(a, [](const Tell& x) { return x.hand > 0 && x.hand < 4; }).c_str(), line(a, [](const Tell& x) { return x.hand > 3 && x.hand < 8; }).c_str(), line(a, [](const Tell& x) { return x.hand > 7; }).c_str()); }
+    printf("\n");
+  }
+  return 0;
+}
 int main(int argc, char** argv) {
+  if (argc > 4 && !strcmp(argv[1], "duel")) return duel(argc, argv);
   if (argc < 4) { fprintf(stderr, "bench make <file> <positions> net= opp= | bench test <file> <advice> ...\n"); return 1; }
   const int T = getenv("JOBS") ? atoi(getenv("JOBS")) : (int)std::thread::hardware_concurrency(); std::vector<std::thread> th;
   if (!strcmp(argv[1], "make")) {
