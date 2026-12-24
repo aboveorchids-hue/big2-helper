@@ -28,13 +28,13 @@ static float* g_val = 0;            // results: per play, deal by deal
 #define MAXPLAY 64
 
 EXPORT(io) int* io() { return g_io; }
-EXPORT(nin) int nin() { return NIN; }
+EXPORT(knows) int knows(int nin) { return nin == NIN || nin == NIN1; }   // (whether it can run a network with so many features)
 // memory for a network of these widths (netSize numbers, as in the file); to be filled in before anything else
-EXPORT(net) float* net(int w1, int w2, int w3) {
+EXPORT(net) float* net(int nin, int w1, int w2, int w3) {
   if (!S) { S = (Search*)take(sizeof(Search)); g_split = (SplitCache*)take(sizeof(SplitCache)); g_val = (float*)take(sizeof(float) * MAXDEALS * MAXPLAY); S->o = SearchOpt(); S->r = Rng(1); S->me = 0; S->nh = 0; }
-  float* m = (float*)take(netSize(w1, w2, w3) * 4); netBind(S->N, m, w1, w2, w3); return m;
+  float* m = (float*)take(netSize(nin, w1, w2, w3) * 4); netBind(S->N, m, nin, w1, w2, w3); return m;
 }
-EXPORT(netFloats) int netFloats(int w1, int w2, int w3) { return (int)netSize(w1, w2, w3); }
+EXPORT(netFloats) int netFloats(int nin, int w1, int w2, int w3) { return (int)netSize(nin, w1, w2, w3); }
 EXPORT(vals) float* vals() { return g_val; }
 EXPORT(maxDeals) int maxDeals() { return MAXDEALS; }
 static inline u64 setAt(int i) { return (u64)(u32)g_io[i] | (u64)(u32)g_io[i + 1] << 32; }

@@ -42,7 +42,11 @@ enum {
   F_LSB = F_LSN + 8,        // its 4 lowest singles: unseen cards above each (8 steps)
   F_UWIN = F_LSB + 32,      // straights the cards not seen can still make (10)
   F_UTRI = F_UWIN + 10,     // how many ranks have 3 or more not seen (0..5+)
-  NIN = F_UTRI + 6
+  NIN1 = F_UTRI + 6,        // (networks trained before the next ones were added know only those above)
+  F_SKIP = NIN1,            // ranks each of the others passed over when beating a single, a pair (3 x 26)
+  F_LEAD = F_SKIP + 78,     // the last single, the last pair each of them led with (3 x 26)
+  F_O5 = F_LEAD + 78,       // ranks in the five-card plays each of them made (3 x 13)
+  NIN = F_O5 + 39
 };
 #define MAXF 256
 static inline int bucketUp(int n) { return n <= 4 ? n : n <= 6 ? 5 : n <= 9 ? 6 : 7; }      // 0 1 2 3 4 5-6 7-9 10+
@@ -54,8 +58,8 @@ static inline u64 pairRanks(u64 U) {
   return (a & b) | (c & d) | ((a | b) & (c | d));
 }
 
-// what does not depend on the play: hand H still whole
-static inline int stateFeats(const Game& g, int p, u16* f) {
+// what does not depend on the play: hand H still whole (nin: how many features the network knows)
+static inline int stateFeats(const Game& g, int p, u16* f, int nin = NIN) {
   int n = 0; const u64 H = g.hand[p], U = ALL52 & ~H & ~g.played;
   for (u64 x = U; x; x &= x - 1) f[n++] = (u16)(F_U + lowBit(x));
   int mn = 99;
@@ -80,6 +84,14 @@ static inline int stateFeats(const Game& g, int p, u16* f) {
   u64 any = U | (U >> 1); any |= any >> 2; any &= 0x1111111111111ull;
   for (int o = 0; o < 10; o++) if ((any & WINBITS[o]) == WINBITS[o]) f[n++] = (u16)(F_UWIN + o);
   { const u64 k = countsKey(U), M = 0x1111111111111ull; const int t = pc64(((k >> 2) & M) | ((k >> 1) & k & M)); f[n++] = (u16)(F_UTRI + (t > 5 ? 5 : t)); }
+  if (nin > NIN1) for (int j = 0; j < 3; j++) {
+    const int q = (p + 1 + j) & 3;
+    for (int x = g.skipS[q]; x; x &= x - 1) f[n++] = (u16)(F_SKIP + j * 26 + __builtin_ctz(x));
+    for (int x = g.skipP[q]; x; x &= x - 1) f[n++] = (u16)(F_SKIP + j * 26 + 13 + __builtin_ctz(x));
+    if (g.leadS[q] < 13) f[n++] = (u16)(F_LEAD + j * 26 + g.leadS[q]);
+    if (g.leadP[q] < 13) f[n++] = (u16)(F_LEAD + j * 26 + 13 + g.leadP[q]);
+    for (int x = g.fiveR[q]; x; x &= x - 1) f[n++] = (u16)(F_O5 + j * 13 + __builtin_ctz(x));
+  }
   return n;
 }
 // your cards (left after play m)
@@ -172,11 +184,11 @@ static inline int playFeats(const Game& g, int p, const Combo& m, u16* f) {
 #endif
 typedef float vf __attribute__((vector_size(VB), aligned(VB)));
 enum { VL = VB / 4 };
-struct Net { int w1, w2, w3; float *A, *a, *B, *b, *C, *c, *D, *d; };   // A: NIN x w1, B: w1 x w2, C: w2 x w3, D: NOUT x w3
-static inline size_t netSize(int w1, int w2, int w3) { return (size_t)NIN * w1 + w1 + (size_t)w2 * w1 + w2 + (size_t)w3 * w2 + w3 + (size_t)NOUT * w3 + 16; }
-static inline void netBind(Net& n, float* m, int w1, int w2, int w3) {   // (m aligned to VB; w1, w2, w3 multiples of 16)
-  n.w1 = w1; n.w2 = w2; n.w3 = w3;
-  n.A = m; m += (size_t)NIN * w1; n.a = m; m += w1; n.B = m; m += (size_t)w2 * w1; n.b = m; m += w2;
+struct Net { int nin, w1, w2, w3; float *A, *a, *B, *b, *C, *c, *D, *d; };   // A: NIN x w1, B: w1 x w2, C: w2 x w3, D: NOUT x w3
+static inline size_t netSize(int nin, int w1, int w2, int w3) { return (size_t)nin * w1 + w1 + (size_t)w2 * w1 + w2 + (size_t)w3 * w2 + w3 + (size_t)NOUT * w3 + 16; }
+static inline void netBind(Net& n, float* m, int nin, int w1, int w2, int w3) {   // (m aligned to VB; w1, w2, w3 multiples of 16)
+  n.nin = nin; n.w1 = w1; n.w2 = w2; n.w3 = w3;
+  n.A = m; m += (size_t)nin * w1; n.a = m; m += w1; n.B = m; m += (size_t)w2 * w1; n.b = m; m += w2;
   n.C = m; m += (size_t)w3 * w2; n.c = m; m += w3; n.D = m; m += (size_t)NOUT * w3; n.d = m;
 }
 static inline void vadd(float* x, const float* y, int n) { vf* X = (vf*)x; const vf* Y = (const vf*)y; for (int i = 0; i < n / VL; i++) X[i] += Y[i]; }
@@ -251,7 +263,7 @@ static inline void netPlays(const Net& N, const Game& g, int p, const Combo* C, 
   alignas(VB) float base[MAXW], acc[MAXW];
   u16 f[MAXF]; const u64 H = g.hand[p];
   __builtin_memcpy(base, N.a, sizeof(float) * N.w1);
-  { int k = stateFeats(g, p, f); k += handFeats(H, f + k); netSum(N, base, f, k); }
+  { int k = stateFeats(g, p, f, N.nin); k += handFeats(H, f + k); netSum(N, base, f, k); }
   for (int i = 0; i < n; i++) {
     __builtin_memcpy(acc, base, sizeof(float) * N.w1);
     // your hand less the cards played

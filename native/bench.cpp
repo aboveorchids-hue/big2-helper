@@ -34,7 +34,7 @@ static Combo moveOf(const Game& g, int q, Table& T, Ctx& c, Rng& r) { return T.n
 
 static void makePart(int id, int T, int want, const Hero& me, const Hero& on, int deals, u32 seed, std::vector<Pos>& out) {
   g_split = (SplitCache*)calloc(1, sizeof(SplitCache)); std::unique_ptr<Ctx> c(new Ctx); Search& S = *c->S; Rng r(seed * 7919u + id * 104729u);
-  Net M; netBind(M, me.net.m.get(), me.net.w1, me.net.w2, me.net.w3); Table tb; netBind(tb.N, on.net.m.get(), on.net.w1, on.net.w2, on.net.w3);
+  Net M; netBind(M, me.net.m.get(), me.net.nin, me.net.w1, me.net.w2, me.net.w3); Table tb; netBind(tb.N, on.net.m.get(), on.net.nin, on.net.w1, on.net.w2, on.net.w3);
   while ((int)out.size() < want / T) {
     u64 h[4]; dealHands(r.next(), h); const bool sw = r.below(2); if (sw) swapHands(h, r.next(), 0, false);
     int cur = 0; for (int q = 0; q < 4; q++) if (h[q] & 1) cur = q;

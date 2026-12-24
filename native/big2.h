@@ -144,10 +144,13 @@ struct Game {
   u16 singles[4], pairs[4];   // ranks it played as a single / as a pair
   u8 fives[4];                // five-card plays made
   u8 pSingle[4], pPair[4], pStraight[4], pFull[4];
+  u16 skipS[4], skipP[4];     // ranks it passed over when it beat a single (a pair) with a higher one than it needed
+  u16 fiveR[4];               // ranks in its five-card plays
+  u8 leadS[4], leadP[4];      // the rank of the last single (pair) it led with (99: none)
   u8 swap;                    // a swap game (every seat may have swapped cards before the first play)
 };
 static inline void newGame(Game& g, const u64* hands, int cur, int swap = 0) {
-  for (int q = 0; q < 4; q++) { g.hand[q] = hands[q]; g.by[q] = 0; g.singles[q] = g.pairs[q] = 0; g.fives[q] = 0; g.pSingle[q] = g.pPair[q] = g.pStraight[q] = g.pFull[q] = 99; }
+  for (int q = 0; q < 4; q++) { g.hand[q] = hands[q]; g.by[q] = 0; g.singles[q] = g.pairs[q] = 0; g.fives[q] = 0; g.pSingle[q] = g.pPair[q] = g.pStraight[q] = g.pFull[q] = 99; g.skipS[q] = g.skipP[q] = g.fiveR[q] = 0; g.leadS[q] = g.leadP[q] = 99; }
   g.played = 0; g.last = PASS(); g.lastP = -1; g.cur = (i8)cur; g.winner = -1; g.passed = 0; g.first = true; g.finalPlay = PASS(); g.swap = (u8)swap;
 }
 static inline int cnt(const Game& g, int q) { return pc64(g.hand[q]); }
@@ -181,7 +184,10 @@ static inline void noteMove(Game& g, int p, const Combo& c) {
     else if (t.type == T_FULL) { if (t.key < g.pFull[p]) g.pFull[p] = t.key; }
   } else {
     g.played |= c.set; g.by[p] |= c.set;
-    if (c.type == T_SINGLE) g.singles[p] |= 1 << (c.key >> 2); else if (c.type == T_PAIR) g.pairs[p] |= 1 << (c.key >> 2); else g.fives[p]++;
+    const int r = c.key >> 2, lr = g.last.key >> 2;
+    if (c.type == T_SINGLE) { g.singles[p] |= 1 << r; if (g.last.type == T_PASS) g.leadS[p] = (u8)r; else if (g.last.type == T_SINGLE && r > lr) g.skipS[p] |= (1 << r) - (2 << lr); }
+    else if (c.type == T_PAIR) { g.pairs[p] |= 1 << r; if (g.last.type == T_PASS) g.leadP[p] = (u8)r; else if (g.last.type == T_PAIR && r > lr) g.skipP[p] |= (1 << r) - (2 << lr); }
+    else { g.fives[p]++; g.fiveR[p] |= (u16)ranksOf(c.set); }
     g.last = c; g.lastP = (i8)p; g.first = false;
   }
 }

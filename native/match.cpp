@@ -23,15 +23,15 @@
 #include <thread>
 #include <atomic>
 
-struct NetFile { std::shared_ptr<float> m; int w1, w2, w3; };
+struct NetFile { std::shared_ptr<float> m; int nin, w1, w2, w3; };
 static NetFile loadNet(const std::string& path) {
   static std::map<std::string, NetFile> seen; static std::mutex mu; std::lock_guard<std::mutex> l(mu);
   auto it = seen.find(path); if (it != seen.end()) return it->second;
   FILE* f = fopen(path.c_str(), "rb"); int h[6];
-  if (!f || fread(h, 4, 6, f) != 6 || h[0] != 0x32473243 || h[1] != NIN) { fprintf(stderr, "bad net %s\n", path.c_str()); exit(1); }
-  const size_t n = netSize(h[2], h[3], h[4]); float* m = (float*)aligned_alloc(64, (n * 4 + 127) / 64 * 64);
+  if (!f || fread(h, 4, 6, f) != 6 || h[0] != 0x32473243 || (h[1] != NIN && h[1] != NIN1)) { fprintf(stderr, "bad net %s\n", path.c_str()); exit(1); }
+  const size_t n = netSize(h[1], h[2], h[3], h[4]); float* m = (float*)aligned_alloc(64, (n * 4 + 127) / 64 * 64);
   if (fread(m, 4, n, f) != n) { fprintf(stderr, "short net %s\n", path.c_str()); exit(1); } fclose(f);
-  NetFile r{std::shared_ptr<float>(m, free), h[2], h[3], h[4]}; seen[path] = r; return r;
+  NetFile r{std::shared_ptr<float>(m, free), h[1], h[2], h[3], h[4]}; seen[path] = r; return r;
 }
 struct Hero { std::string name, spec; std::map<std::string, std::string> o; double num(const char* k, double d) const { auto i = o.find(k); return i == o.end() ? d : atof(i->second.c_str()); } NetFile net, net2; };
 static Hero parse(const std::string& s) {
@@ -46,13 +46,13 @@ struct Ctx { List L; std::unique_ptr<Search> S{new Search}; std::vector<PassRec>
 // the search's advice: racing as pool.js does (deals in batches, a play dropped once clearly behind), the network's own
 // values counted as `prior` deals
 static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info) {
-  Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3);
+  Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3);
   S.g = g; S.me = 0; S.nh = 0;
   S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.stop = (int)h.num("stop", 0); S.o.habit = h.num("habit", 0); S.o.hslip = h.num("hslip", 0.2); S.o.away = h.num("away", 0.05); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
   int count[4]; for (int q = 0; q < 4; q++) count[q] = cnt(g, q);
   searchPrep(S, g.hand[0], count, c.ev.data(), (int)c.ev.size(), g.swap, g.last, g.lastP, g.passed, g.first, g.played);
   if (getenv("CHECK")) {   // what the search makes of the plays seen, against the game as it was
-    auto same1 = [](const Game& a, const Game& b) { for (int q = 0; q < 4; q++) if (cnt(a, q) != cnt(b, q) || a.by[q] != b.by[q] || a.singles[q] != b.singles[q] || a.pairs[q] != b.pairs[q] || a.fives[q] != b.fives[q] || a.pSingle[q] != b.pSingle[q] || a.pPair[q] != b.pPair[q] || a.pStraight[q] != b.pStraight[q] || a.pFull[q] != b.pFull[q]) return false; return a.played == b.played && same(a.last, b.last) && (a.last.type == T_PASS || a.lastP == b.lastP) && a.passed == b.passed && a.cur == b.cur && a.first == b.first; };
+    auto same1 = [](const Game& a, const Game& b) { for (int q = 0; q < 4; q++) if (cnt(a, q) != cnt(b, q) || a.by[q] != b.by[q] || a.singles[q] != b.singles[q] || a.pairs[q] != b.pairs[q] || a.fives[q] != b.fives[q] || a.pSingle[q] != b.pSingle[q] || a.pPair[q] != b.pPair[q] || a.pStraight[q] != b.pStraight[q] || a.pFull[q] != b.pFull[q] || a.skipS[q] != b.skipS[q] || a.skipP[q] != b.skipP[q] || a.fiveR[q] != b.fiveR[q] || a.leadS[q] != b.leadS[q] || a.leadP[q] != b.leadP[q]) return false; return a.played == b.played && same(a.last, b.last) && (a.last.type == T_PASS || a.lastP == b.lastP) && a.passed == b.passed && a.cur == b.cur && a.first == b.first; };
     static std::atomic<long> okn{0}, bad{0}; bool good = S.nh == (int)c.hist.size() && same1(S.g, g); for (int k = 0; good && k < S.nh; k++) good = same1(S.h[k].g, c.hist[k].g) && same(S.h[k].m, c.hist[k].m);
     (good ? okn : bad)++; if ((okn + bad) % 1000 == 0) fprintf(stderr, "history: %ld the same, %ld not\n", (long)okn, (long)bad);
   }
@@ -99,17 +99,17 @@ static Combo heroMove(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info
   if (h.name == "smart") return playSmart(g, 0, c.L);
   if (h.name == "s") return playS(g, 0, c.L);
   if (h.name == "nn" && h.o.count("close")) {
-    Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3); Combo C[MAXC]; float out[2 * MAXC]; int n = fastCands(g, 0, C); Combo ob;
+    Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); Combo C[MAXC]; float out[2 * MAXC]; int n = fastCands(g, 0, C); Combo ob;
     if (obviousC(g, 0, C, n, ob)) return ob; if (g.last.type != T_PASS) C[n++] = PASS(); if (n == 1) return C[0]; netPlays(S.N, g, 0, C, n, out);
     std::vector<Stat> st; int b = 0; for (int i = 0; i < n; i++) { st.push_back({C[i], 0, 1, out[2 * i], false}); if (out[2 * i] > out[2 * b]) b = i; }
     return preferKeep(g.hand[0], st, C[b], h.num("close", 0));
   }
   if (h.name == "nn" && h.o.count("ext")) {   // ext=1: every choice of suits, not only the one leaving the highest cards
-    Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3); static thread_local Combo C[MAXL + 1]; static thread_local float out[2 * MAXL + 2]; genLegal(g, 0, c.L); Combo ob;
+    Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); static thread_local Combo C[MAXL + 1]; static thread_local float out[2 * MAXL + 2]; genLegal(g, 0, c.L); Combo ob;
     if (obvious(g, 0, c.L, ob)) return ob; int n = c.L.n; for (int i = 0; i < n; i++) C[i] = c.L.a[i]; if (g.last.type != T_PASS) C[n++] = PASS(); if (n == 1) return C[0]; netPlays(S.N, g, 0, C, n, out);
     int b = 0; for (int i = 1; i < n; i++) if (out[2 * i] > out[2 * b]) b = i; return C[b];
   }
-  if (h.name == "nn") { Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3); Rng r(1); const Combo m = netMove(S.N, g, 0, S.w, r, 0); return h.o.count("suits") ? bestSuits(S.N, g, 0, m) : m; }
+  if (h.name == "nn") { Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); Rng r(1); const Combo m = netMove(S.N, g, 0, S.w, r, 0); return h.o.count("suits") ? bestSuits(S.N, g, 0, m) : m; }
   if (h.name == "search") return searchPick(h, g, c, seed, info);
   // b37: the page's advice before the network (神幣優先, its settings; max: the most deals, 3000 there)
   genLegal(g, 0, c.L); List& L = c.L;
@@ -129,7 +129,7 @@ static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppN
   int cur = 0; for (int q = 0; q < 4; q++) if (hd[q] & 1) cur = q;
   Game g; newGame(g, hd, cur, swap); Opp o[4]; for (int q = 1; q < 4; q++) o[q] = makeOpp(oppNet ? O_S : kind, q, (u64)seed * 4 + rot);
   i8 fw[4] = {0, 1, 1, 1}; Habit fh[4]; if (kind == O_STYLE) { for (int q = 1; q < 4; q++) { if (same3) o[q].st = same3[q]; fh[q] = o[q].st.h; } c.fixWho = fw; c.fixHab = fh; }
-  c.passes.clear(); c.hist.clear(); c.ev.clear(); Net ON; if (oppNet) netBind(ON, oppNet->net.m.get(), oppNet->net.w1, oppNet->net.w2, oppNet->net.w3); Rng nr(seed * 31 + rot);
+  c.passes.clear(); c.hist.clear(); c.ev.clear(); Net ON; if (oppNet) netBind(ON, oppNet->net.m.get(), oppNet->net.nin, oppNet->net.w1, oppNet->net.w2, oppNet->net.w3); Rng nr(seed * 31 + rot);
   for (int k = 1; g.winner < 0 && k <= 400; k++) {
     const int p = g.cur; Combo m;
     if (!p) m = heroMove(h, g, c, (u32)((u64)seed * 131 + rot * 17 + k * 7), info);
@@ -143,7 +143,7 @@ static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppN
   }
   if (c.mem) {   // (the hand is over: what it says about the three)
     Search& S = *c.S; int count[4]; for (int q = 0; q < 4; q++) count[q] = std::max(1, cnt(g, q)); const u64 mine = g.hand[0] ? g.hand[0] : 0;
-    netBind(S.N, h.net.m.get(), h.net.w1, h.net.w2, h.net.w3); S.me = 0; searchPrep(S, mine, count, c.ev.data(), (int)c.ev.size(), g.swap, PASS(), -1, 0, false, g.played);
+    netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); S.me = 0; searchPrep(S, mine, count, c.ev.data(), (int)c.ev.size(), g.swap, PASS(), -1, 0, false, g.played);
     searchInit(S, seed + rot); S.mem = c.mem; S.o.recall = h.num("recall", 0.7); S.o.burn = 80; searchLearn(S, *c.mem, 48);
   }
   return {pointsFor(g, 0), g.winner == 0};

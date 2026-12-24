@@ -18,8 +18,8 @@
   async function make(wasm, net) {
     const { instance } = await WebAssembly.instantiate(wasm, { env: { js_exp: Math.exp, js_log: Math.log } });
     const e = instance.exports, head = new Int32Array(net, 0, 6);
-    if (head[0] !== 0x314e3242 || head[1] !== e.nin()) throw new Error("net.bin 和 big2.wasm 對不起來");
-    const [, , w1, w2, w3] = head, n = e.netFloats(w1, w2, w3), at = e.net(w1, w2, w3);
+    if (head[0] !== 0x314e3242 || !e.knows(head[1])) throw new Error("net.bin 和 big2.wasm 對不起來");
+    const [, nin, w1, w2, w3] = head, n = e.netFloats(nin, w1, w2, w3), at = e.net(nin, w1, w2, w3);
     halves(new Uint16Array(net, 24, n), new Float32Array(e.memory.buffer, at, n));
     E = e; A = { io: e.io(), vals: e.vals(), max: e.maxDeals(), size: [w1, w2, w3] };
     return A.size;

@@ -23,13 +23,13 @@ static float* newFloats(size_t n) { float* m = (float*)aligned_alloc(64, (n * 4 
 
 static bool saveNet(const char* path, const float* m, int w1, int w2, int w3) {
   std::string tmp = std::string(path) + ".tmp"; FILE* f = fopen(tmp.c_str(), "wb"); if (!f) return false;
-  int h[6] = {0x32473243, NIN, w1, w2, w3, NOUT}; fwrite(h, 4, 6, f); size_t n = netSize(w1, w2, w3); fwrite(m, 4, n, f); fclose(f);
+  int h[6] = {0x32473243, NIN, w1, w2, w3, NOUT}; fwrite(h, 4, 6, f); size_t n = netSize(NIN, w1, w2, w3); fwrite(m, 4, n, f); fclose(f);
   return rename(tmp.c_str(), path) == 0;
 }
 static float* loadNet(const char* path, int* w) {
   FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "no %s\n", path); exit(1); }
   int h[6]; if (fread(h, 4, 6, f) != 6 || h[0] != 0x32473243 || h[1] != NIN) { fprintf(stderr, "bad %s\n", path); exit(1); }
-  size_t n = netSize(h[2], h[3], h[4]); float* m = newFloats(n); if (fread(m, 4, n, f) != n) exit(1); fclose(f);
+  size_t n = netSize(NIN, h[2], h[3], h[4]); float* m = newFloats(n); if (fread(m, 4, n, f) != n) exit(1); fclose(f);
   w[0] = h[2]; w[1] = h[3]; w[2] = h[4]; return m;
 }
 
@@ -125,7 +125,7 @@ static void trainGame(const Net& N, Rng& r, Work& w, std::vector<Sample>& out) {
       if (bots && r.uni() < 0.85) {
         P.seat[q] = 2; const double v = r.uni(); own--;
         P.opp[q] = makeOpp(v < 0.6 ? O_STYLE : v < 0.72 ? O_SMART : v < 0.84 ? O_S : v < 0.9 ? O_RULE : v < 0.95 ? O_GREEDY : O_AUTO, q, r.next());
-      } else if (!POOL.empty()) { P.seat[q] = 1; own--; netBind(P.old[q], POOL[r.below((u32)POOL.size())], W1, W2, W3); }
+      } else if (!POOL.empty()) { P.seat[q] = 1; own--; netBind(P.old[q], POOL[r.below((u32)POOL.size())], NIN, W1, W2, W3); }
     }
   }
   playOn(N, P, r, w, out, BRANCH / own); finish(P, out);
@@ -170,7 +170,7 @@ static void gradAll(const Net& N, const std::vector<Sample>& S, Net& G, double* 
 
 // ---- how it does against each kind of player (the network's best play every time, on the same deals each time) ----
 static void evalPart(const float* m, int kind, int from, int to, bool swap, double* res) {
-  Net N; netBind(N, (float*)m, W1, W2, W3); static thread_local Work w;
+  Net N; netBind(N, (float*)m, NIN, W1, W2, W3); static thread_local Work w;
   for (int d = from; d < to; d++) {
     Rng r(77000001u + d * 7919u); u64 h0[4]; dealHands(r.next(), h0); if (swap) randomSwap(h0, r);
     for (int rot = 0; rot < 4; rot++) {
@@ -195,9 +195,9 @@ int main(int argc, char** argv) {
   const double lr0 = argN("lr", 1e-3), lr1 = argN("lr1", 5e-5); const u32 seed0 = (u32)argN("seed", 1);
   TEMP = argN("temp", 0.7); SELF = argN("self", 0.45); LAMBDA = argN("lambda", 1); SWAPP = argN("swap", 0.5); BRANCH = argN("branch", 0); SUITS = argN("suits", 1); BMAX = (int)argN("bmax", 5);
   W1 = (int)argN("w1", 512); W2 = (int)argN("w2", 64); W3 = (int)argN("w3", 64);
-  if (ARG.count("init")) { int w[3]; P = loadNet(ARG["init"].c_str(), w); W1 = w[0]; W2 = w[1]; W3 = w[2]; NW = netSize(W1, W2, W3); }
+  if (ARG.count("init")) { int w[3]; P = loadNet(ARG["init"].c_str(), w); W1 = w[0]; W2 = w[1]; W3 = w[2]; NW = netSize(NIN, W1, W2, W3); }
   else {
-    NW = netSize(W1, W2, W3); P = newFloats(NW); Net N; netBind(N, P, W1, W2, W3); Rng r(seed0 * 17 + 3);
+    NW = netSize(NIN, W1, W2, W3); P = newFloats(NW); Net N; netBind(N, P, NIN, W1, W2, W3); Rng r(seed0 * 17 + 3);
     for (size_t i = 0; i < (size_t)NIN * W1; i++) N.A[i] = (float)(gauss(r) * 0.08);
     for (size_t i = 0; i < (size_t)W2 * W1; i++) N.B[i] = (float)(gauss(r) * std::sqrt(2.0 / W1));
     for (size_t i = 0; i < (size_t)W3 * W2; i++) N.C[i] = (float)(gauss(r) * std::sqrt(2.0 / W2));
@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
   FILE* lf = fopen((out + "/log.txt").c_str(), "a");
   auto body = [&](int id) {
     g_split = (SplitCache*)calloc(1, sizeof(SplitCache)); Work* w = new Work; Rng r(seed0 * 1000003u + id * 7777777u + (u32)time(0));
-    Net N, G; netBind(N, P, W1, W2, W3); netBind(G, GR[id], W1, W2, W3); std::vector<Sample> carry;
+    Net N, G; netBind(N, P, NIN, W1, W2, W3); netBind(G, GR[id], NIN, W1, W2, W3); std::vector<Sample> carry;
     while (true) {
       // play
       S[id].swap(carry); carry.clear(); long ng = 0;
