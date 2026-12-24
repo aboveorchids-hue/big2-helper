@@ -194,10 +194,50 @@ enum { VL = VB / 4 };
 typedef _Float16 hf;
 #define NETMARK 12345.f
 #endif
+// (the page, WebAssembly: those two layers in whole numbers of 16 bits instead, in place of the ordinary ones: again half as
+// much to read and twice as many added at once. A, a and the sums in units of 1/SHA, B in units of 1/SHB. B2_SHORT natively:
+// the same numbers and the same results, for tests)
+#if defined(__wasm_simd128__) && !defined(B2_SHORT)
+#define B2_SHORT 1
+#endif
+#ifdef B2_SHORT
+typedef i16 sh;
+#define SHA 1024
+#define SHB 32768
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+typedef v128_t vs;
+static inline vs sAll(int x) { return wasm_i16x8_splat((i16)x); }
+static inline vs sAdd(vs a, vs b) { return wasm_i16x8_add(a, b); }
+static inline vs sSub(vs a, vs b) { return wasm_i16x8_sub(a, b); }
+static inline vs sAddCut(vs a, vs b) { return wasm_i16x8_add_sat(a, b); }     // (32767 at most, -32768 at least)
+static inline vs sMul(vs a, vs b) { return wasm_i16x8_q15mulr_sat(a, b); }    // a b / 32768, to the nearest
+static inline int sAbove0(vs a) { return (int)wasm_i16x8_bitmask(wasm_i16x8_gt(a, wasm_i16x8_splat(0))); }
+static inline vs sWideLo(vs a) { return wasm_i32x4_extend_low_i16x8(a); }     // the first four, the last four in 32 bits
+static inline vs sWideHi(vs a) { return wasm_i32x4_extend_high_i16x8(a); }
+static inline vs sAdd32(vs a, vs b) { return wasm_i32x4_add(a, b); }
+#else
+#include <immintrin.h>
+typedef __m128i vs;
+static inline vs sAll(int x) { return _mm_set1_epi16((i16)x); }
+static inline vs sAdd(vs a, vs b) { return _mm_add_epi16(a, b); }
+static inline vs sSub(vs a, vs b) { return _mm_sub_epi16(a, b); }
+static inline vs sAddCut(vs a, vs b) { return _mm_adds_epi16(a, b); }
+static inline vs sMul(vs a, vs b) { return _mm_mulhrs_epi16(a, b); }
+static inline int sAbove0(vs a) { return _mm_movemask_epi8(_mm_packs_epi16(_mm_cmpgt_epi16(a, _mm_setzero_si128()), _mm_setzero_si128())); }
+static inline vs sWideLo(vs a) { return _mm_cvtepi16_epi32(a); }
+static inline vs sWideHi(vs a) { return _mm_cvtepi16_epi32(_mm_srli_si128(a, 8)); }
+static inline vs sAdd32(vs a, vs b) { return _mm_add_epi32(a, b); }
+#endif
+enum { SL = 8 };
+#endif
 struct Net {
   int nin, w1, w2, w3; float *A, *a, *B, *b, *C, *c, *D, *d;   // A: NIN x w1, B: w1 x w2, C: w2 x w3, D: NOUT x w3
 #ifdef B2_HALF
   const hf* H;                                                 // A, a, B and b in half precision, or 0
+#endif
+#ifdef B2_SHORT
+  const sh* Q;                                                 // A, a, B in whole numbers, or 0
 #endif
 };
 static inline size_t netSize(int nin, int w1, int w2, int w3) { return (size_t)nin * w1 + w1 + (size_t)w2 * w1 + w2 + (size_t)w3 * w2 + w3 + (size_t)NOUT * w3 + 16; }
@@ -208,7 +248,25 @@ static inline void netBind(Net& n, float* m, int nin, int w1, int w2, int w3) { 
 #ifdef B2_HALF
   n.H = w1 % 512 == 0 && w2 % 32 == 0 && m[15] == NETMARK ? (const hf*)(m + 16) : 0;
 #endif
+#ifdef B2_SHORT
+  n.Q = 0;
+#endif
 }
+#ifdef B2_SHORT
+static inline float ofHalf(u16 h) {   // a half-precision number (net.bin's are) as an ordinary one
+  const int e = h >> 10 & 31, m = h & 1023; union { u32 i; float f; } x; if (e) x.i = (u32)(e + 112) << 23 | (u32)m << 13; else x.f = m / 16777216.f;
+  return h & 0x8000 ? -x.f : x.f;
+}
+static inline size_t restSize(int w2, int w3) { return w2 + (size_t)w3 * w2 + w3 + (size_t)NOUT * w3 + 16; }
+// the network as net.bin has it (h: netSize numbers, aligned to VB; w1, w2 multiples of 64) made ready to run: the first two
+// layers become whole numbers right there, the rest ordinary ones in m (restSize)
+static inline void netShort(Net& n, u16* h, float* m, int nin, int w1, int w2, int w3) {
+  n.nin = nin; n.w1 = w1; n.w2 = w2; n.w3 = w3; n.A = n.a = n.B = 0; sh* q = (sh*)h; n.Q = q; const size_t k = ((size_t)nin + 1) * w1, e = k + (size_t)w1 * w2;
+  for (size_t i = 0; i < e; i++) { const float x = ofHalf(h[i]) * (i < k ? SHA : SHB); q[i] = (sh)(x > 32767 ? 32767 : x < -32767 ? -32767 : x < 0 ? (int)(x - 0.5f) : (int)(x + 0.5f)); }
+  for (size_t i = 0; i < restSize(w2, w3); i++) m[i] = ofHalf(h[e + i]);
+  n.b = m; m += w2; n.C = m; m += (size_t)w3 * w2; n.c = m; m += w3; n.D = m; m += (size_t)NOUT * w3; n.d = m;
+}
+#endif
 #ifdef B2_HALF
 static inline size_t halfSize(int nin, int w1, int w2) { return ((size_t)nin + 1) * w1 + (size_t)w2 * w1 + w2; }   // (so many: half as many floats' room to be kept after the netSize)
 static inline void toHalf(const float* x, hf* y, size_t n) { for (size_t i = 0; i < n; i += 16) _mm256_store_ph(y + i, _mm512_cvtxps_ph(_mm512_load_ps(x + i))); }
@@ -337,39 +395,120 @@ static inline void netSum(const Net& N, hf* acc, const u16* f, int n, const u16*
 }
 #endif
 
+#ifdef B2_SHORT
+static inline void netFirst(const Net& N, sh* x) { __builtin_memcpy(x, N.Q + (size_t)N.nin * N.w1, sizeof(sh) * N.w1); }
+static inline void netMore(const Net& N, sh* x, const float* off) { for (int i = 0; i < N.w1; i++) x[i] = (sh)(x[i] + (int)(off[i] * SHA + (off[i] < 0 ? -0.5f : 0.5f))); }
+static inline void netSum(const Net& N, sh* acc, const u16* f, int n, const u16* g = 0, int m = 0) {
+  const int w = N.w1;
+  for (int at = 0; at < w; at += 8 * SL) {
+    vs* X = (vs*)(acc + at); vs a = X[0], b = X[1], c = X[2], d = X[3], e = X[4], h = X[5], j = X[6], k = X[7];
+    for (int i = 0; i < n; i++) { const vs* Y = (const vs*)(N.Q + (size_t)f[i] * w + at); a = sAdd(a, Y[0]); b = sAdd(b, Y[1]); c = sAdd(c, Y[2]); d = sAdd(d, Y[3]); e = sAdd(e, Y[4]); h = sAdd(h, Y[5]); j = sAdd(j, Y[6]); k = sAdd(k, Y[7]); }
+    for (int i = 0; i < m; i++) { const vs* Y = (const vs*)(N.Q + (size_t)g[i] * w + at); a = sSub(a, Y[0]); b = sSub(b, Y[1]); c = sSub(c, Y[2]); d = sSub(d, Y[3]); e = sSub(e, Y[4]); h = sSub(h, Y[5]); j = sSub(j, Y[6]); k = sSub(k, Y[7]); }
+    X[0] = a; X[1] = b; X[2] = c; X[3] = d; X[4] = e; X[5] = h; X[6] = j; X[7] = k;
+  }
+}
+// for each set of eight: which of them, how many
+struct Picks { u16 at[256][8]; u8 n[256]; constexpr Picks() : at(), n() { for (int m = 0; m < 256; m++) for (int b = 0; b < 8; b++) if (m >> b & 1) at[m][n[m]++] = (u16)b; } };
+alignas(16) static constexpr Picks PICKS;
+static inline void netTop(const Net& N, const sh* x, float* out) {
+  alignas(VB) float h2[MAXW], h3[MAXW]; alignas(16) int t[MAXW]; alignas(16) u16 ix[MAXW + 8]; const sh* M = N.Q + ((size_t)N.nin + 1) * N.w1; const int w2 = N.w2; int c = 0;
+  for (int i = 0; i < N.w1; i += SL) { const int k = sAbove0(*(const vs*)(x + i)); __builtin_memcpy(ix + c, PICKS.at[k], 16); vs y; __builtin_memcpy(&y, ix + c, 16); y = sAdd(y, sAll(i)); __builtin_memcpy(ix + c, &y, 16); c += PICKS.n[k]; }
+  __builtin_memset(t, 0, sizeof(int) * w2);
+  // (units of 1/2048, a few rows at a time so that no sum is too much for 16 bits, then added up in 32)
+  for (int from = 0; from < c; from += 32) {
+    const int to = c < from + 32 ? c : from + 32;
+    for (int at = 0; at < w2; at += 8 * SL) {
+      vs h[8]; for (int j = 0; j < 8; j++) h[j] = sAll(0);
+      for (int i = from; i < to; i++) {
+        const vs* R = (const vs*)(M + (size_t)ix[i] * w2 + at); const int y = 2 * x[ix[i]]; const vs s = sAll(y > 32767 ? 32767 : y);
+#pragma GCC unroll 8
+        for (int j = 0; j < 8; j++) h[j] = sAddCut(h[j], sMul(s, R[j]));
+      }
+      vs* T = (vs*)(t + at); for (int j = 0; j < 8; j++) { T[2 * j] = sAdd32(T[2 * j], sWideLo(h[j])); T[2 * j + 1] = sAdd32(T[2 * j + 1], sWideHi(h[j])); }
+    }
+  }
+  for (int j = 0; j < w2; j++) { const float y = N.b[j] + t[j] * (1 / (2.f * SHA)); h2[j] = y > 0 ? y : 0; }
+  layer(N.C, N.c, h2, w2, N.w3, h3);
+  for (int i = 0; i < NOUT; i++) out[i] = vdot(N.D + (size_t)i * N.w3, h3, N.w3) + N.d[i];
+}
+#endif
+
 // what is known of the others (z: NKN numbers for the seat after you, the next, the next) as an addition to the first
 // layer's sums, the same for the whole hand; false: nothing to add
 static inline bool netKnow(const Net& N, const float* z, float* off) {
   bool any = false; if (N.nin < NINK) return false;
   __builtin_memset(off, 0, sizeof(float) * N.w1);
+#ifdef B2_SHORT
+  if (N.Q) { for (int k = 0; k < 3 * NKN; k++) if (z[k] != 0) { any = true; const sh* Y = N.Q + (size_t)(NIN + k) * N.w1; const float t = z[k] / SHA; for (int i = 0; i < N.w1; i++) off[i] += t * Y[i]; } return any; }
+#endif
   for (int k = 0; k < 3 * NKN; k++) if (z[k] != 0) { any = true; vf* X = (vf*)off; const vf* Y = (const vf*)(N.A + (size_t)(NIN + k) * N.w1); const vf t = z[k] - (vf){}; for (int i = 0; i < N.w1 / VL; i++) X[i] += t * Y[i]; }
   return any;
 }
+// the numbers of the first layer in use: what a sum must not be mixed with another's
+static inline const void* netWho(const Net& N, const float*) { return N.A; }
+#ifdef B2_HALF
+static inline const void* netWho(const Net& N, const hf*) { return N.H; }
+#endif
+#ifdef B2_SHORT
+static inline const void* netWho(const Net& N, const sh*) { return N.Q; }
+#endif
+// The first layer's sums for a seat about to choose, kept from its last choice: most of what it knows then is still so, and
+// only what has changed is added or taken off. Whole numbers give just what adding everything gives; the others are added up
+// anew now and then, before the rounding shows. (Whoever changes a network's numbers after it was used must add 1 to
+// g_netEra.)
+static int g_netEra = 0;
+template <class F> struct Kept { const void* who; int age, era; u64 on[(NINK + 63) / 64]; alignas(VB) F x[MAXW]; };
+template <class F> static inline const F* keptSum(const Net& N, const Game& g, int p) {
+  static B2_TLS Kept<F> kept[4]; Kept<F>& K = kept[p]; enum { NB = (NINK + 63) / 64 };
+  u16 f[MAXF], a[MAXF], b[MAXF]; int k = stateFeats(g, p, f, N.nin), na = 0, nb = 0; k += handFeats(g.hand[p], f + k); u64 on[NB] = {}; for (int i = 0; i < k; i++) on[f[i] >> 6] |= 1ull << (f[i] & 63);
+  int d = 0; for (int i = 0; i < NB; i++) d += pc64(on[i] ^ K.on[i]);
+  if (K.who == netWho(N, (F*)0) && K.era == g_netEra && d < k && ((F)1.5f == (F)1 || (K.age += d) < 400)) {
+    for (int i = 0; i < NB; i++) { for (u64 x = on[i] & ~K.on[i]; x; x &= x - 1) a[na++] = (u16)(64 * i + lowBit(x)); for (u64 x = K.on[i] & ~on[i]; x; x &= x - 1) b[nb++] = (u16)(64 * i + lowBit(x)); }
+    netSum(N, K.x, a, na, b, nb);
+  } else { K.who = netWho(N, (F*)0); K.age = 0; K.era = g_netEra; netFirst(N, K.x); netSum(N, K.x, f, k); }
+  __builtin_memcpy(K.on, on, sizeof on); return K.x;
+}
 // the value of each play C[0..n) for seat p to move: out[2*i] points, out[2*i+1] log-odds of going out first (off: netKnow's)
 template <class F> static inline void netPlaysIn(const Net& N, const Game& g, int p, const Combo* C, int n, float* out, const float* off) {
-  alignas(VB) F base[MAXW], acc[MAXW];
-  u16 f[MAXF]; const u64 H = g.hand[p];
-  netFirst(N, base);
-  { int k = stateFeats(g, p, f, N.nin); k += handFeats(H, f + k); netSum(N, base, f, k); if (off) netMore(N, base, off); }
-  for (int i = 0; i < n; i++) {
-    __builtin_memcpy(acc, base, sizeof(F) * N.w1);
-    // your hand less the cards played
-    u16 less[32]; int nl = 0, k = 0;
-    for (u64 x = C[i].set; x; x &= x - 1) less[nl++] = (u16)(F_HC + lowBit(x));
-    for (u64 x = C[i].set; x; ) {
-      const int r = lowBit(x) >> 2, k0 = cnt4(H, r), k1 = k0 - cnt4(C[i].set, r); x &= ~(15ull << (4 * r));
-      less[nl++] = (u16)(F_HR + r * 4 + k0 - 1);
-      if (k1) f[k++] = (u16)(F_HR + r * 4 + k1 - 1);
+  enum { GR = 32, NC = 96 };   // (so many plays at a time; no play changes more than NC features)
+  alignas(VB) F base[MAXW], acc[MAXW]; const F* from = keptSum<F>(N, g, p); const u64 H = g.hand[p];
+  if (off) { __builtin_memcpy(base, from, sizeof(F) * N.w1); netMore(N, base, off); from = base; }
+  // What each play adds, and (from NINK on) takes away: your hand less the cards played. What most of the plays have in
+  // common is done once for all of them, and undone for those that have it not. (A play can have a feature twice: two
+  // straights alike left in the hand. The second one counts too, by itself: twice[].)
+  static B2_TLS u8 times[2 * NINK]; static B2_TLS u16 last[2 * NINK]; u16 f[GR][NC], all[GR * NC], twice[GR][4]; int nf[GR], nt[GR];
+  for (int at = 0; at < n; at += GR) {
+    const int m = n - at < GR ? n - at : GR; int na = 0;
+    for (int i = 0; i < m; i++) {
+      u16* c = f[i]; int k = 0; const Combo& M = C[at + i];
+      for (u64 x = M.set; x; x &= x - 1) c[k++] = (u16)(NINK + F_HC + lowBit(x));
+      for (u64 x = M.set; x; ) {
+        const int r = lowBit(x) >> 2, k0 = cnt4(H, r), k1 = k0 - cnt4(M.set, r); x &= ~(15ull << (4 * r));
+        c[k++] = (u16)(NINK + F_HR + r * 4 + k0 - 1);
+        if (k1) c[k++] = (u16)(F_HR + r * 4 + k1 - 1);
+      }
+      k += playFeats(g, p, M, c + k); nf[i] = nt[i] = 0;
+      for (int j = 0; j < k; j++) { const int x = c[j]; if (last[x] == i + 1) { twice[i][nt[i]++] = (u16)x; continue; } last[x] = (u16)(i + 1); c[nf[i]++] = (u16)x; if (!times[x]++) all[na++] = (u16)x; }
     }
-    k += playFeats(g, p, C[i], f + k);
-    netSum(N, acc, f, k, less, nl);
-    netTop(N, acc, out + 2 * i);
-    out[2 * i] *= PT;
+    u16 plus[NC], less[NC], both[NC]; int np = 0, nl = 0, nb = 0;
+    for (int j = 0; j < na; j++) { const int c = all[j]; if (2 * times[c] > m + 1) { both[nb++] = (u16)c; if (c < NINK) plus[np++] = (u16)c; else less[nl++] = (u16)(c - NINK); } else times[c] = 0; }   // (from here on: whether it is in common)
+    if (nb) { if (from != base) { __builtin_memcpy(base, from, sizeof(F) * N.w1); from = base; } netSum(N, base, plus, np, less, nl); }
+    for (int i = 0; i < m; i++) {
+      np = nl = 0; for (int j = 0; j < nt[i]; j++) plus[np++] = twice[i][j];
+      for (int j = 0; j < nf[i]; j++) { const int c = f[i][j]; last[c] = (u16)(i + 1); if (!times[c]) { if (c < NINK) plus[np++] = (u16)c; else less[nl++] = (u16)(c - NINK); } }
+      for (int j = 0; j < nb; j++) { const int c = both[j]; if (last[c] != i + 1) { if (c < NINK) less[nl++] = (u16)c; else plus[np++] = (u16)(c - NINK); } }
+      __builtin_memcpy(acc, from, sizeof(F) * N.w1); netSum(N, acc, plus, np, less, nl); netTop(N, acc, out + 2 * (at + i)); out[2 * (at + i)] *= PT;
+    }
+    if (nb && at + GR < n) { np = nl = 0; for (int j = 0; j < nb; j++) { const int c = both[j]; if (c < NINK) less[nl++] = (u16)c; else plus[np++] = (u16)(c - NINK); } netSum(N, base, plus, np, less, nl); }
+    for (int j = 0; j < na; j++) { times[all[j]] = 0; last[all[j]] = 0; }
   }
 }
 static inline void netPlays(const Net& N, const Game& g, int p, const Combo* C, int n, float* out, const float* off = 0) {
 #ifdef B2_HALF
   if (N.H) { netPlaysIn<hf>(N, g, p, C, n, out, off); return; }
+#endif
+#ifdef B2_SHORT
+  if (N.Q) { netPlaysIn<sh>(N, g, p, C, n, out, off); return; }
 #endif
   netPlaysIn<float>(N, g, p, C, n, out, off);
 }

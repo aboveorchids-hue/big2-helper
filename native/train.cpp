@@ -354,7 +354,7 @@ int main(int argc, char** argv) {
       }
       bar.arrive_and_wait();
       if (id == 0) {
-        const double t = secs(); phase = 0; games = gcount;
+        g_netEra++; const double t = secs(); phase = 0; games = gcount;
         if (t > hours * 3600) { stop = true; phase = 1; } else if (t - tEval > evEvery) { phase = 1; tEval = t; }
         if (it % 4000 == 0) { float* c = keepOld(EMA); if (POOL.size() < 24) POOL.push_back(c); else { const int k = rand() % 24; free(POOL[k]); POOL[k] = c; } }
         if (phase || t - tLog > 60) { fprintf(lf, "%.0fs it %ld games %ld (%.0f/s) lr %.2g  loss %.4f win %.4f\n", t, it, games, games / t, lr, lsum[0] / lsum[2], lsum[1] / lsum[2]); fflush(lf); lsum[0] = lsum[1] = lsum[2] = 0; tLog = t; }

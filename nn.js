@@ -6,21 +6,13 @@
   "use strict";
   let E = null, A = null;   // the WebAssembly functions; where its numbers go in and out
 
-  // half-precision numbers (net.bin) to ordinary ones
-  function halves(u16, out) {
-    const T = new Float32Array(65536);
-    for (let h = 0; h < 65536; h++) {
-      const s = h & 0x8000 ? -1 : 1, e = h >> 10 & 31, m = h & 1023;
-      T[h] = e === 0 ? s * m * Math.pow(2, -24) : s * (1 + m / 1024) * Math.pow(2, e - 15);
-    }
-    for (let i = 0; i < u16.length; i++) out[i] = T[u16[i]];
-  }
   async function make(wasm, net) {
     const { instance } = await WebAssembly.instantiate(wasm, { env: { js_exp: Math.exp, js_log: Math.log } });
     const e = instance.exports, head = new Int32Array(net, 0, 6);
     if (head[0] !== 0x314e3242 || !e.knows(head[1])) throw new Error("net.bin 和 big2.wasm 對不起來");
-    const [, nin, w1, w2, w3] = head, n = e.netFloats(nin, w1, w2, w3), at = e.net(nin, w1, w2, w3);
-    halves(new Uint16Array(net, 24, n), new Float32Array(e.memory.buffer, at, n));
+    // (net.bin's half-precision numbers as they are; ready() makes them what it runs on)
+    const [, nin, w1, w2, w3] = head, n = e.netHalves(nin, w1, w2, w3), at = e.net(nin, w1, w2, w3);
+    new Uint16Array(e.memory.buffer, at, n).set(new Uint16Array(net, 24, n)); e.ready();
     E = e; A = { io: e.io(), vals: e.vals(), max: e.maxDeals(), size: [w1, w2, w3], mem: [0, 1, 2].map((i) => e.memSize(i)) };
     return A.size;
   }
