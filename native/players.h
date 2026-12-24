@@ -5,6 +5,15 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <sys/mman.h>
+
+// room for so many numbers, 0 at first, in large pages of memory
+static float* bigFloats(size_t n) {
+  const size_t big = (size_t)2 << 20, b = (n * 4 + big - 1) / big * big; float* m = (float*)aligned_alloc(big, b);
+  madvise(m, b, MADV_HUGEPAGE); memset(m, 0, b); return m;
+}
 
 // ---- b37's advice: deals drawn at random, every play played out on each, your next plays by small simulations ----
 struct PassRec { int q; Combo last; };

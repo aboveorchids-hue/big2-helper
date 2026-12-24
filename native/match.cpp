@@ -29,8 +29,12 @@ static NetFile loadNet(const std::string& path) {
   auto it = seen.find(path); if (it != seen.end()) return it->second;
   FILE* f = fopen(path.c_str(), "rb"); int h[6];
   if (!f || fread(h, 4, 6, f) != 6 || h[0] != 0x32473243 || (h[1] != NINK && h[1] != NIN && h[1] != NIN1)) { fprintf(stderr, "bad net %s\n", path.c_str()); exit(1); }
-  const size_t n = netSize(h[1], h[2], h[3], h[4]); float* m = (float*)aligned_alloc(64, (n * 4 + 127) / 64 * 64);
+  const size_t n = netSize(h[1], h[2], h[3], h[4]); float* m = bigFloats(n + (h[1] + 1 + h[3]) * (size_t)h[2]);
   if (fread(m, 4, n, f) != n) { fprintf(stderr, "short net %s\n", path.c_str()); exit(1); } fclose(f);
+  m[n - 1] = 0;
+#ifdef B2_HALF
+  if (!getenv("NOHALF")) netHalf(m, h[1], h[2], h[3], h[4]);
+#endif
   NetFile r{std::shared_ptr<float>(m, free), h[1], h[2], h[3], h[4]}; seen[path] = r; return r;
 }
 struct Hero { std::string name, spec; std::map<std::string, std::string> o; double num(const char* k, double d) const { auto i = o.find(k); return i == o.end() ? d : atof(i->second.c_str()); } NetFile net, net2; };

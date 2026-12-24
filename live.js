@@ -411,6 +411,15 @@
       if (!S || !S.events || S.events.filter((e) => e.k === "count" && e.c).length < 3) return null;
       return { my: (S.my || []).slice(), counts: S.counts.slice(), swap: !!S.swap, last: null, lastP: -1, passed: [], first: false, played: S.played.slice(), events: eventsOf(S) };
     }
+    // the same as a line of text, for the hands kept to train the AI on real players (index.html): your 13 cards | what you
+    // swapped out > got (- no swap game, ? not known) | the cards everyone was left with | who played what, in order: the
+    // seat (0 you, 1 to your right, ...) and the cards (. PASS, ?n so many cards not read). A card: A-Z a-z = 0-51
+    const cardText = (ids) => ids.map((c) => String.fromCharCode(c < 26 ? 65 + c : 71 + c)).join("");
+    function handText(S) {
+      const P = handOver(S), w = S && S.swap;
+      if (!P || !S.hand0) return null;
+      return [cardText(S.hand0), !w ? "-" : w.gave ? `${cardText(w.gave)}>${cardText(w.got)}` : "?", P.counts.join(","), P.events.map((e) => e.s + (e.c ? cardText(e.c) : e.n ? `?${e.n}` : ".")).join("")].join("|");
+    }
     // the position for the network's search (nn.js): what everyone has played and passed on so far, in order
     function posOf(S, g) {
       const R = S.round, events = eventsOf(S);
@@ -474,7 +483,7 @@
     function reset() { L.S = ST.blank(); L.ring = []; L.lastO = null; L.waitCount = 0; L.seen = []; L.shows = []; L.disp = [null, null, null, null]; L.busySince = 0; L.odd = null; }
     function restore(S) { if (S && S.v === 2) { L.S = S; L.lastO = null; L.ring = []; } }
     const setSwapMode = (on) => { L.swapMode = !!on; };
-    return { process, advise, passesOf, posOf, handOver, reset, restore, recKey, turnKey, setSwapMode, swapInfo, setSwapAdvice, startSwap, get S() { return L.S; } };
+    return { process, advise, passesOf, posOf, handOver, handText, reset, restore, recKey, turnKey, setSwapMode, swapInfo, setSwapAdvice, startSwap, get S() { return L.S; } };
   }
 
   const api = { create, agree, news };

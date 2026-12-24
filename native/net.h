@@ -186,13 +186,40 @@ static inline int playFeats(const Game& g, int p, const Combo& m, u16* f) {
 #endif
 typedef float vf __attribute__((vector_size(VB), aligned(VB)));
 enum { VL = VB / 4 };
-struct Net { int nin, w1, w2, w3; float *A, *a, *B, *b, *C, *c, *D, *d; };   // A: NIN x w1, B: w1 x w2, C: w2 x w3, D: NOUT x w3
+// (native, on a processor that adds half-precision numbers: the first two layers, nearly all of the work, kept in those too,
+// right after the network's own numbers: half as much to read, twice as many added at once. netHalf puts them there and
+// marks it)
+#if defined(__AVX512FP16__) && !defined(B2_NOHALF)
+#define B2_HALF 1
+typedef _Float16 hf;
+#define NETMARK 12345.f
+#endif
+struct Net {
+  int nin, w1, w2, w3; float *A, *a, *B, *b, *C, *c, *D, *d;   // A: NIN x w1, B: w1 x w2, C: w2 x w3, D: NOUT x w3
+#ifdef B2_HALF
+  const hf* H;                                                 // A, a, B and b in half precision, or 0
+#endif
+};
 static inline size_t netSize(int nin, int w1, int w2, int w3) { return (size_t)nin * w1 + w1 + (size_t)w2 * w1 + w2 + (size_t)w3 * w2 + w3 + (size_t)NOUT * w3 + 16; }
 static inline void netBind(Net& n, float* m, int nin, int w1, int w2, int w3) {   // (m aligned to VB; w1, w2, w3 multiples of 16)
   n.nin = nin; n.w1 = w1; n.w2 = w2; n.w3 = w3;
   n.A = m; m += (size_t)nin * w1; n.a = m; m += w1; n.B = m; m += (size_t)w2 * w1; n.b = m; m += w2;
   n.C = m; m += (size_t)w3 * w2; n.c = m; m += w3; n.D = m; m += (size_t)NOUT * w3; n.d = m;
+#ifdef B2_HALF
+  n.H = w1 % 512 == 0 && w2 % 32 == 0 && m[15] == NETMARK ? (const hf*)(m + 16) : 0;
+#endif
 }
+#ifdef B2_HALF
+static inline size_t halfSize(int nin, int w1, int w2) { return ((size_t)nin + 1) * w1 + (size_t)w2 * w1 + w2; }   // (so many: half as many floats' room to be kept after the netSize)
+static inline void toHalf(const float* x, hf* y, size_t n) { for (size_t i = 0; i < n; i += 16) _mm256_store_ph(y + i, _mm512_cvtxps_ph(_mm512_load_ps(x + i))); }
+static inline void fromHalf(const hf* x, float* y, int n) { for (int i = 0; i < n; i += 16) _mm512_store_ps(y + i, _mm512_cvtxph_ps(_mm256_load_ph(x + i))); }
+// (from, to: only these of the numbers, multiples of 16)
+static inline void netHalf(float* m, int nin, int w1, int w2, int w3, size_t from = 0, size_t to = ~(size_t)0) {
+  const size_t n = halfSize(nin, w1, w2), k = netSize(nin, w1, w2, w3); if (to > n) to = n;
+  if (from < to) toHalf(m + from, (hf*)(m + k) + from, to - from);
+  if (!from) m[k - 1] = NETMARK;
+}
+#endif
 static inline void vadd(float* x, const float* y, int n) { vf* X = (vf*)x; const vf* Y = (const vf*)y; for (int i = 0; i < n / VL; i++) X[i] += Y[i]; }
 static inline void vsub(float* x, const float* y, int n) { vf* X = (vf*)x; const vf* Y = (const vf*)y; for (int i = 0; i < n / VL; i++) X[i] -= Y[i]; }
 #if defined(__AVX512F__)
@@ -207,13 +234,10 @@ static inline float vdot(const float* x, const float* y, int n) {
   return hsum(s0 + s1);
 }
 static inline void vrelu(float* x, int n) { vf* X = (vf*)x; const vf z = {}; for (int i = 0; i < n / VL; i++) X[i] = X[i] > z ? X[i] : z; }
-#define MAXW 1024
-// out = bias + the rows of M (n x m) times x, leaving out the rows where x is 0 or less, then max(0, out)
-static inline void layer(const float* M, const float* bias, const float* x, int n, int m, float* out) {
-  vf h[MAXW / VL]; const vf* b = (const vf*)bias; const int k = m / VL;
-  for (int j = 0; j < k; j++) h[j] = b[j];
-  // (which are not 0 first, without a branch each; then four rows at a time)
-  u16 ix[MAXW + 4]; int c = 0;
+#define MAXW 2048
+// which of x[0..n) are more than 0, found without a branch each (ix: room for 16 more); how many
+static inline int above0(const float* x, int n, u16* ix) {
+  int c = 0;
 #if defined(__AVX512F__) && defined(__AVX512VBMI2__) && defined(__AVX512BW__)
   for (int i = 0; i < n; i += 16) {
     const __mmask16 mk = _mm512_cmp_ps_mask(_mm512_load_ps(x + i), _mm512_setzero_ps(), _CMP_GT_OQ);
@@ -222,6 +246,13 @@ static inline void layer(const float* M, const float* bias, const float* x, int 
 #else
   for (int i = 0; i < n; i++) { ix[c] = (u16)i; c += x[i] > 0; }
 #endif
+  return c;
+}
+// out = bias + the rows of M (n x m) times x, leaving out the rows where x is 0 or less, then max(0, out)
+static inline void layer(const float* M, const float* bias, const float* x, int n, int m, float* out) {
+  vf h[MAXW / VL]; const vf* b = (const vf*)bias; const int k = m / VL;
+  for (int j = 0; j < k; j++) h[j] = b[j];
+  u16 ix[MAXW + 16]; const int c = above0(x, n, ix);   // (then four rows at a time)
   int i = 0;
   for (; i + 3 < c; i += 4) {
     const vf *R0 = (const vf*)(M + (size_t)ix[i] * m), *R1 = (const vf*)(M + (size_t)ix[i + 1] * m), *R2 = (const vf*)(M + (size_t)ix[i + 2] * m), *R3 = (const vf*)(M + (size_t)ix[i + 3] * m);
@@ -260,6 +291,52 @@ static inline void netSum(const Net& N, float* acc, const u16* f, int n, const u
   }
 }
 
+// the first layer's sums, in ordinary numbers and in half precision: where they start, more added, the rest of the way
+static inline void netFirst(const Net& N, float* x) { __builtin_memcpy(x, N.a, sizeof(float) * N.w1); }
+static inline void netMore(const Net& N, float* x, const float* off) { vadd(x, off, N.w1); }
+#ifdef B2_HALF
+static inline void netFirst(const Net& N, hf* x) { __builtin_memcpy(x, N.H + (size_t)N.nin * N.w1, sizeof(hf) * N.w1); }
+static inline void netMore(const Net& N, hf* x, const float* off) { for (int i = 0; i < N.w1; i += 16) _mm256_store_ph(x + i, _mm256_add_ph(_mm256_load_ph(x + i), _mm512_cvtxps_ph(_mm512_load_ps(off + i)))); }
+static inline void netTop(const Net& N, const hf* x, float* out) {
+  alignas(64) float h2[MAXW], h3[MAXW]; const hf *M = N.H + ((size_t)N.nin + 1) * N.w1, *b = M + (size_t)N.w2 * N.w1; const int k = N.w2 / 32;
+  __m512h h[MAXW / 32]; for (int j = 0; j < k; j++) h[j] = _mm512_load_ph(b + 32 * j);
+  u16 ix[MAXW + 32]; int c = 0;
+  { __m512i at = _mm512_set_epi16(31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0); const __m512i up = _mm512_set1_epi16(32);
+    for (int i = 0; i < N.w1; i += 32) { const __mmask32 mk = _mm512_cmp_ph_mask(_mm512_load_ph(x + i), _mm512_setzero_ph(), _CMP_GT_OQ); _mm512_storeu_si512(ix + c, _mm512_maskz_compress_epi16(mk, at)); c += __builtin_popcount(mk); at = _mm512_add_epi16(at, up); } }
+  int i = 0;
+  for (; i + 3 < c; i += 4) {
+    const hf *R0 = M + (size_t)ix[i] * N.w2, *R1 = M + (size_t)ix[i + 1] * N.w2, *R2 = M + (size_t)ix[i + 2] * N.w2, *R3 = M + (size_t)ix[i + 3] * N.w2;
+    const __m512h t0 = _mm512_set1_ph(x[ix[i]]), t1 = _mm512_set1_ph(x[ix[i + 1]]), t2 = _mm512_set1_ph(x[ix[i + 2]]), t3 = _mm512_set1_ph(x[ix[i + 3]]);
+    for (int j = 0; j < k; j++) h[j] = _mm512_add_ph(h[j], _mm512_add_ph(_mm512_fmadd_ph(t0, _mm512_load_ph(R0 + 32 * j), _mm512_mul_ph(t1, _mm512_load_ph(R1 + 32 * j))), _mm512_fmadd_ph(t2, _mm512_load_ph(R2 + 32 * j), _mm512_mul_ph(t3, _mm512_load_ph(R3 + 32 * j)))));
+  }
+  for (; i < c; i++) for (int j = 0; j < k; j++) h[j] = _mm512_fmadd_ph(_mm512_set1_ph(x[ix[i]]), _mm512_load_ph(M + (size_t)ix[i] * N.w2 + 32 * j), h[j]);
+  for (int j = 0; j < k; j++) { const __m512h y = _mm512_max_ph(h[j], _mm512_setzero_ph()); _mm512_store_ps(h2 + 32 * j, _mm512_cvtxph_ps(_mm512_castph512_ph256(y))); _mm512_store_ps(h2 + 32 * j + 16, _mm512_cvtxph_ps(_mm256_castpd_ph(_mm512_extractf64x4_pd(_mm512_castph_pd(y), 1)))); }
+  layer(N.C, N.c, h2, N.w2, N.w3, h3);
+  for (int z = 0; z < NOUT; z++) out[z] = vdot(N.D + (size_t)z * N.w3, h3, N.w3) + N.d[z];
+}
+static inline void netSum(const Net& N, hf* acc, const u16* f, int n, const u16* g = 0, int m = 0) {
+  const int w = N.w1;
+  for (int at = 0; at < w; at += 512) {
+    __m512h v[16];
+#pragma GCC unroll 16
+    for (int k = 0; k < 16; k++) v[k] = _mm512_load_ph(acc + at + 32 * k);
+    for (int i = 0; i < n; i++) {
+      const hf* Y = N.H + (size_t)f[i] * w + at;
+      if (i + 6 < n) { const char* q = (const char*)(N.H + (size_t)f[i + 6] * w + at); for (int z = 0; z < 1024; z += 64) __builtin_prefetch(q + z); }
+#pragma GCC unroll 16
+      for (int k = 0; k < 16; k++) v[k] = _mm512_add_ph(v[k], _mm512_load_ph(Y + 32 * k));
+    }
+    for (int i = 0; i < m; i++) {
+      const hf* Y = N.H + (size_t)g[i] * w + at;
+#pragma GCC unroll 16
+      for (int k = 0; k < 16; k++) v[k] = _mm512_sub_ph(v[k], _mm512_load_ph(Y + 32 * k));
+    }
+#pragma GCC unroll 16
+    for (int k = 0; k < 16; k++) _mm512_store_ph(acc + at + 32 * k, v[k]);
+  }
+}
+#endif
+
 // what is known of the others (z: NKN numbers for the seat after you, the next, the next) as an addition to the first
 // layer's sums, the same for the whole hand; false: nothing to add
 static inline bool netKnow(const Net& N, const float* z, float* off) {
@@ -269,13 +346,13 @@ static inline bool netKnow(const Net& N, const float* z, float* off) {
   return any;
 }
 // the value of each play C[0..n) for seat p to move: out[2*i] points, out[2*i+1] log-odds of going out first (off: netKnow's)
-static inline void netPlays(const Net& N, const Game& g, int p, const Combo* C, int n, float* out, const float* off = 0) {
-  alignas(VB) float base[MAXW], acc[MAXW];
+template <class F> static inline void netPlaysIn(const Net& N, const Game& g, int p, const Combo* C, int n, float* out, const float* off) {
+  alignas(VB) F base[MAXW], acc[MAXW];
   u16 f[MAXF]; const u64 H = g.hand[p];
-  __builtin_memcpy(base, N.a, sizeof(float) * N.w1);
-  { int k = stateFeats(g, p, f, N.nin); k += handFeats(H, f + k); netSum(N, base, f, k); if (off) vadd(base, off, N.w1); }
+  netFirst(N, base);
+  { int k = stateFeats(g, p, f, N.nin); k += handFeats(H, f + k); netSum(N, base, f, k); if (off) netMore(N, base, off); }
   for (int i = 0; i < n; i++) {
-    __builtin_memcpy(acc, base, sizeof(float) * N.w1);
+    __builtin_memcpy(acc, base, sizeof(F) * N.w1);
     // your hand less the cards played
     u16 less[32]; int nl = 0, k = 0;
     for (u64 x = C[i].set; x; x &= x - 1) less[nl++] = (u16)(F_HC + lowBit(x));
@@ -289,4 +366,10 @@ static inline void netPlays(const Net& N, const Game& g, int p, const Combo* C, 
     netTop(N, acc, out + 2 * i);
     out[2 * i] *= PT;
   }
+}
+static inline void netPlays(const Net& N, const Game& g, int p, const Combo* C, int n, float* out, const float* off = 0) {
+#ifdef B2_HALF
+  if (N.H) { netPlaysIn<hf>(N, g, p, C, n, out, off); return; }
+#endif
+  netPlaysIn<float>(N, g, p, C, n, out, off);
 }

@@ -23,7 +23,6 @@
 
 static std::map<std::string, std::string> ARG;
 static double argN(const char* k, double d) { auto it = ARG.find(k); return it == ARG.end() ? d : atof(it->second.c_str()); }
-static float* newFloats(size_t n) { float* m = (float*)aligned_alloc(64, (n * 4 + 127) / 64 * 64); memset(m, 0, n * 4); return m; }
 
 static bool saveNet(const char* path, const float* m, int w1, int w2, int w3) {
   std::string tmp = std::string(path) + ".tmp"; FILE* f = fopen(tmp.c_str(), "wb"); if (!f) return false;
@@ -33,13 +32,15 @@ static bool saveNet(const char* path, const float* m, int w1, int w2, int w3) {
 static float* loadNet(const char* path, int* w) {
   FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "no %s\n", path); exit(1); }
   int h[6]; if (fread(h, 4, 6, f) != 6 || h[0] != 0x32473243 || h[1] != NINK) { fprintf(stderr, "bad %s\n", path); exit(1); }
-  size_t n = netSize(NINK, h[2], h[3], h[4]); float* m = newFloats(n); if (fread(m, 4, n, f) != n) exit(1); fclose(f);
+  size_t n = netSize(NINK, h[2], h[3], h[4]); float* m = bigFloats(n + (NINK + 1 + h[3]) * (size_t)h[2]); if (fread(m, 4, n, f) != n) exit(1); fclose(f); m[n - 1] = 0;
   w[0] = h[2]; w[1] = h[3]; w[2] = h[4]; return m;
 }
 
 struct Sample { u16 n; u16 f[200]; float y, w; int z; };   // (z: which of ZS was known of the others, -1: nothing)
 struct Zs { float z[3 * NKN]; };
-static thread_local std::vector<Zs> ZS;       // (of the batch at hand)
+static std::vector<std::vector<Sample>> SAMP; static std::vector<std::vector<Zs>> KNEW;   // the batch at hand, by the thread that played it
+static thread_local std::vector<Zs>* ZS;      // (this thread's of KNEW)
+static std::atomic<int> nextChunk{0};
 static int W1, W2, W3; static size_t NW;
 static float *P, *EMA, *AM, *AV;              // weights now, their running average, Adam's two moments
 static std::vector<float*> POOL;              // earlier versions
@@ -165,16 +166,28 @@ static void trainGame(const Net& N, Rng& r, Work& w, Crowd& C, std::vector<Sampl
     Zs z; memset(&z, 0, sizeof z); bool any = false;
     for (int j = 0; j < 3; j++) { const int o = (q + 1 + j) & 3; if (r.uni() < 0.12) continue; const float* x = P.seat[o] == 2 ? about[o] : C.f[C.nets[r.below((u32)C.nets.size())]].z; if (x) { memcpy(z.z + j * NKN, x, sizeof(float) * NKN); any = true; } }
     if (any && netKnow(N, z.z, off[q])) P.off[q] = off[q];
-    if (any) { P.z[q] = (int)ZS.size(); ZS.push_back(z); }
+    if (any) { P.z[q] = (int)ZS->size(); ZS->push_back(z); }
   }
   playOn(N, P, r, w, out, BRANCH / own); finish(P, out);
 }
 
 // ---- learning ----
 static inline void axpy(float* y, const float* x, float a, int n) { vf* Y = (vf*)y; const vf* X = (const vf*)x; const vf t = a - (vf){}; for (int i = 0; i < n / VL; i++) Y[i] += t * X[i]; }
+static inline void hsum4(const vf* s, float* o) {
+#if defined(__AVX512F__)
+  const __m512 a = (__m512)s[0], b = (__m512)s[1], c = (__m512)s[2], d = (__m512)s[3], x = _mm512_add_ps(_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b)), y = _mm512_add_ps(_mm512_unpacklo_ps(c, d), _mm512_unpackhi_ps(c, d));
+  const __m512 u = _mm512_add_ps(_mm512_shuffle_ps(x, y, 0x44), _mm512_shuffle_ps(x, y, 0xee)); const __m256 v = _mm256_add_ps(_mm512_castps512_ps256(u), _mm512_extractf32x8_ps(u, 1));
+  _mm_storeu_ps(o, _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
+#else
+  for (int j = 0; j < 4; j++) o[j] = hsum(s[j]);
+#endif
+}
 static void gradSample(const Net& N, const Sample& s, Net& G, float* d1, double* loss, const float* off) {
   alignas(VB) float x[MAXW], h2[MAXW], h3[MAXW], d2[MAXW], d3[MAXW]; float out[NOUT];
-  memcpy(x, N.a, 4 * W1); if (off) vadd(x, off, W1); netSum(N, x, s.f, s.n);
+#ifdef B2_HALF
+  if (N.H) { alignas(64) hf y[MAXW]; netFirst(N, y); if (off) netMore(N, y, off); netSum(N, y, s.f, s.n); fromHalf(y, x, W1); } else
+#endif
+  { netFirst(N, x); if (off) netMore(N, x, off); netSum(N, x, s.f, s.n); }
   layer(N.B, N.b, x, W1, W2, h2);
   layer(N.C, N.c, h2, W2, W3, h3);
   for (int i = 0; i < NOUT; i++) out[i] = vdot(N.D + (size_t)i * W3, h3, W3) + N.d[i];
@@ -189,26 +202,54 @@ static void gradSample(const Net& N, const Sample& s, Net& G, float* d1, double*
   vadd(G.c, d3, W3);
   for (int i = 0; i < W2; i++) { if (!(h2[i] > 0)) { d2[i] = 0; continue; } d2[i] = vdot(N.C + (size_t)i * W3, d3, W3); axpy(G.C + (size_t)i * W3, d3, h2[i], W3); }
   vadd(G.b, d2, W2);
-  for (int i = 0; i < W1; i++) { if (!(x[i] > 0)) { d1[i] = 0; continue; } d1[i] = vdot(N.B + (size_t)i * W2, d2, W2); axpy(G.B + (size_t)i * W2, d2, x[i], W2); }
+  u16 ix[MAXW + 16]; const int c = above0(x, W1, ix), k = W2 / VL; const vf* E = (const vf*)d2; memset(d1, 0, 4 * W1); int i = 0;
+  for (; i + 3 < c; i += 4) {
+    const vf *B[4]; vf *Y[4], t[4], s[4] = {}; for (int j = 0; j < 4; j++) { const int u = ix[i + j]; B[j] = (const vf*)(N.B + (size_t)u * W2); Y[j] = (vf*)(G.B + (size_t)u * W2); t[j] = x[u] - (vf){}; }
+    for (int z = 0; z < k; z++) { const vf e = E[z]; s[0] += B[0][z] * e; s[1] += B[1][z] * e; s[2] += B[2][z] * e; s[3] += B[3][z] * e; Y[0][z] += t[0] * e; Y[1][z] += t[1] * e; Y[2][z] += t[2] * e; Y[3][z] += t[3] * e; }
+    float o[4]; hsum4(s, o); for (int j = 0; j < 4; j++) d1[ix[i + j]] = o[j];
+  }
+  for (; i < c; i++) { const int u = ix[i]; d1[u] = vdot(N.B + (size_t)u * W2, d2, W2); axpy(G.B + (size_t)u * W2, d2, x[u], W2); }
   vadd(G.a, d1, W1);
 }
-// samples a chunk at a time: the first layer's weights get each feature's changes from the whole chunk in one go
-#define CHUNK 128
-static void gradAll(const Net& N, const std::vector<Sample>& S, Net& G, double* loss) {
-  alignas(VB) static thread_local float d1[CHUNK * MAXW]; static thread_local std::vector<u16> at; static thread_local u32 start[NIN + 1];
-  static thread_local std::vector<int> zi; static thread_local std::vector<int> zat; zat.assign(ZS.size(), -1);
-  alignas(VB) static thread_local float zoff[CHUNK * MAXW], zsum[CHUNK * MAXW];   // (what is known of the others: as many different ones as a chunk has)
-  for (size_t a = 0; a < S.size(); a += CHUNK) {
-    const int k = (int)std::min<size_t>(CHUNK, S.size() - a);
-    memset(start, 0, sizeof start);
-    zi.clear(); for (int i = 0; i < k; i++) { const int z = S[a + i].z; if (z >= 0 && zat[z] < 0) { zat[z] = (int)zi.size(); netKnow(N, ZS[z].z, zoff + zi.size() * W1); memset(zsum + zi.size() * W1, 0, 4 * W1); zi.push_back(z); } }
-    for (int i = 0; i < k; i++) { const Sample& s = S[a + i]; gradSample(N, s, G, d1 + (size_t)i * W1, loss, s.z >= 0 ? zoff + (size_t)zat[s.z] * W1 : 0); if (s.z >= 0) vadd(zsum + (size_t)zat[s.z] * W1, d1 + (size_t)i * W1, W1); for (int j = 0; j < s.n; j++) start[s.f[j] + 1]++; }
+// all threads' samples a chunk at a time, whoever is free taking the next: the first layer's weights get each feature's
+// changes from the whole chunk in one go (d1, kept in half precision where there is such a thing, times DS)
+#define CHUNK 256
+#ifdef B2_HALF
+typedef hf dt; static const float DS = 16;
+static inline void keepD(const float* d, dt* y) { for (int i = 0; i < W1; i += 16) _mm256_store_ph(y + i, _mm512_cvtxps_ph(_mm512_mul_ps(_mm512_max_ps(_mm512_set1_ps(-14), _mm512_min_ps(_mm512_set1_ps(14), _mm512_load_ps(d + i))), _mm512_set1_ps(DS)))); }   // (so that no sum of CHUNK is too much for a half)
+static inline void addD(float* acc, const dt* D, const u16* at, int n) {
+  alignas(64) hf t[MAXW]; memcpy(t, D + (size_t)at[0] * W1, sizeof(hf) * W1); Net x{}; x.w1 = W1; x.H = D; netSum(x, t, at + 1, n - 1);
+  const __m512 k = _mm512_set1_ps(1 / DS); for (int c = 0; c < W1; c += 16) _mm512_store_ps(acc + c, _mm512_fmadd_ps(_mm512_cvtxph_ps(_mm256_load_ph(t + c)), k, _mm512_load_ps(acc + c)));
+}
+#else
+typedef float dt;
+static inline void keepD(const float* d, dt* y) { memcpy(y, d, 4 * W1); }
+static inline void addD(float* acc, const dt* D, const u16* at, int n) { Net x{}; x.w1 = W1; x.A = (float*)D; netSum(x, acc, at, n); }
+#endif
+static void gradAll(const Net& N, Net& G, double* loss) {
+  alignas(VB) static thread_local dt dh[CHUNK * MAXW]; static thread_local std::vector<u16> at; static thread_local u32 start[NIN + 1];
+  static thread_local std::vector<int> zi, zat; alignas(VB) static thread_local float zoff[CHUNK * MAXW], zsum[CHUNK * MAXW];   // (what is known of the others: as many different ones as a chunk has)
+  for (;;) {
+    int c = nextChunk++; size_t t = 0; for (; t < SAMP.size(); t++) { const int n = (int)((SAMP[t].size() + CHUNK - 1) / CHUNK); if (c < n) break; c -= n; }
+    if (t == SAMP.size()) return;
+    const std::vector<Sample>& S = SAMP[t]; const std::vector<Zs>& Z = KNEW[t]; const size_t a = (size_t)c * CHUNK; const int k = (int)std::min<size_t>(CHUNK, S.size() - a);
+    memset(start, 0, sizeof start); zat.assign(Z.size(), -1);
+    zi.clear(); for (int i = 0; i < k; i++) { const int z = S[a + i].z; if (z >= 0 && zat[z] < 0) { zat[z] = (int)zi.size(); netKnow(N, Z[z].z, zoff + zi.size() * W1); memset(zsum + zi.size() * W1, 0, 4 * W1); zi.push_back(z); } }
+    for (int i = 0; i < k; i++) {
+      const Sample& s = S[a + i]; alignas(VB) float d1[MAXW]; const size_t z = s.z >= 0 ? (size_t)zat[s.z] * W1 : 0;
+      gradSample(N, s, G, d1, loss, s.z >= 0 ? zoff + z : 0); if (s.z >= 0) vadd(zsum + z, d1, W1); keepD(d1, dh + (size_t)i * W1); for (int j = 0; j < s.n; j++) start[s.f[j] + 1]++;
+    }
     for (int f = 0; f < NIN; f++) start[f + 1] += start[f];
     at.resize(start[NIN]); { static thread_local u32 w[NIN]; memcpy(w, start, sizeof w); for (int i = 0; i < k; i++) { const Sample& s = S[a + i]; for (int j = 0; j < s.n; j++) at[w[s.f[j]]++] = (u16)i; } }
-    for (size_t j = 0; j < zi.size(); j++) { const float* z = ZS[zi[j]].z; for (int x = 0; x < 3 * NKN; x++) if (z[x] != 0) axpy(G.A + (size_t)(NIN + x) * W1, zsum + j * W1, z[x], W1); zat[zi[j]] = -1; }
-    Net D = N; D.A = d1;
-    for (int f = 0; f < NIN; f++) if (start[f + 1] > start[f]) netSum(D, G.A + (size_t)f * W1, at.data() + start[f], (int)(start[f + 1] - start[f]));
+    for (size_t j = 0; j < zi.size(); j++) { const float* z = Z[zi[j]].z; for (int x = 0; x < 3 * NKN; x++) if (z[x] != 0) axpy(G.A + (size_t)(NIN + x) * W1, zsum + j * W1, z[x], W1); }
+    for (int f = 0; f < NIN; f++) if (start[f + 1] > start[f]) addD(G.A + (size_t)f * W1, dh, at.data() + start[f], (int)(start[f + 1] - start[f]));
   }
+}
+// a network's first layer kept in half precision too (where there is such a thing)
+static void half(float* m) {
+#ifdef B2_HALF
+  if (W1 % 512 == 0 && W2 % 32 == 0) netHalf(m, NINK, W1, W2, W3);
+#endif
 }
 
 // ---- how it does against each kind of player (the network's best play every time, on the same deals each time) ----
@@ -254,22 +295,23 @@ static void evalKnown(const float* m, int from, int to, Crowd& C, double* res) {
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) { std::string a = argv[i]; size_t e = a.find('='); if (e != std::string::npos) ARG[a.substr(0, e)] = a.substr(e + 1); }
   const std::string out = ARG.count("out") ? ARG["out"] : "."; const double hours = argN("hours", 1);
-  const int T = (int)argN("threads", std::thread::hardware_concurrency()), PER = (int)argN("batch", 16384) / T;
+  const int T = (int)argN("threads", std::thread::hardware_concurrency()), BATCH = (int)argN("batch", 16384);
   const double lr0 = argN("lr", 1e-3), lr1 = argN("lr1", 5e-5); const u32 seed0 = (u32)argN("seed", 1);
   TEMP = argN("temp", 0.7); SELF = argN("self", 0.45); LAMBDA = argN("lambda", 1); SWAPP = argN("swap", 0.5); BRANCH = argN("branch", 0); SUITS = argN("suits", 1); KNOWN = argN("known", 0.65); BMAX = (int)argN("bmax", 5);
   W1 = (int)argN("w1", 512); W2 = (int)argN("w2", 64); W3 = (int)argN("w3", 64);
   if (ARG.count("init")) { int w[3]; P = loadNet(ARG["init"].c_str(), w); W1 = w[0]; W2 = w[1]; W3 = w[2]; NW = netSize(NINK, W1, W2, W3); }
   else {
-    NW = netSize(NINK, W1, W2, W3); P = newFloats(NW); Net N; netBind(N, P, NINK, W1, W2, W3); Rng r(seed0 * 17 + 3);
+    NW = netSize(NINK, W1, W2, W3); P = bigFloats(NW + (NINK + 1 + W2) * (size_t)W1); Net N; netBind(N, P, NINK, W1, W2, W3); Rng r(seed0 * 17 + 3);
     for (size_t i = 0; i < (size_t)NIN * W1; i++) N.A[i] = (float)(gauss(r) * 0.08);
     for (size_t i = 0; i < (size_t)W2 * W1; i++) N.B[i] = (float)(gauss(r) * std::sqrt(2.0 / W1));
     for (size_t i = 0; i < (size_t)W3 * W2; i++) N.C[i] = (float)(gauss(r) * std::sqrt(2.0 / W2));
     for (size_t i = 0; i < (size_t)NOUT * W3; i++) N.D[i] = (float)(gauss(r) * 0.01);
   }
-  if (ARG.count("init")) { float* c = newFloats(NW); memcpy(c, P, NW * 4); POOL.push_back(c); }
-  EMA = newFloats(NW); memcpy(EMA, P, NW * 4); AM = newFloats(NW); AV = newFloats(NW);
-  std::vector<float*> GR(T); for (auto& g : GR) g = newFloats(NW);
-  std::vector<std::vector<Sample>> S(T); std::vector<std::array<double, 3>> LS(T); std::vector<std::array<double, 10>> ER(T);
+  half(P); const size_t NH = (NINK + 1 + W2) * (size_t)W1; auto keepOld = [&](const float* m) { float* c = bigFloats(NW + NH); memcpy(c, m, NW * 4); half(c); return c; };
+  if (ARG.count("init")) POOL.push_back(keepOld(P));
+  EMA = keepOld(P); AM = bigFloats(NW); AV = bigFloats(NW);
+  std::vector<float*> GR(T); for (auto& g : GR) g = bigFloats(NW);
+  SAMP.resize(T); KNEW.resize(T); std::atomic<int> played{0}; std::vector<std::array<double, 3>> LS(T); std::vector<std::array<double, 10>> ER(T);
   std::barrier bar(T); std::atomic<bool> stop{false};
   const auto t0 = std::chrono::steady_clock::now();
   // (its own time: what it got of the processor, over its threads; so it can be paused, or run behind other work)
@@ -280,41 +322,46 @@ int main(int argc, char** argv) {
   FILE* lf = fopen((out + "/log.txt").c_str(), "a");
   auto body = [&](int id) {
     g_split = (SplitCache*)calloc(1, sizeof(SplitCache)); Work* w = new Work; Rng r(seed0 * 1000003u + id * 7777777u + (u32)time(0));
-    Net N, G; netBind(N, P, NINK, W1, W2, W3); netBind(G, GR[id], NINK, W1, W2, W3); std::vector<Sample> carry;
+    Net N, G; netBind(N, P, NINK, W1, W2, W3); netBind(G, GR[id], NINK, W1, W2, W3); std::vector<Sample>& S = SAMP[id]; ZS = &KNEW[id];
     Crowd C; C.S = new Search; C.S->o = SearchOpt(); fitAny(0, C.any); if (KNOWN > 0) for (int i = 0; i < 12; i++) crowdAdd(N, r, *w, C, 1024); long since = 0;
     while (true) {
-      // play
-      S[id].swap(carry); carry.clear(); ZS.clear(); long ng = 0;
-      while ((int)S[id].size() < PER) { trainGame(N, r, *w, C, S[id]); ng++; if (KNOWN > 0 && ++since >= 100) { since = 0; crowdAdd(N, r, *w, C, 1024); } }
+      // play, until all threads together have enough
+      S.clear(); ZS->clear(); long ng = 0;
+      while (played < BATCH) { const int had = (int)S.size(); trainGame(N, r, *w, C, S); played += (int)S.size() - had; ng++; if (KNOWN > 0 && ++since >= 100) { since = 0; crowdAdd(N, r, *w, C, 1024); } }
       gcount += ng;
       // learn from what was played
       memset(GR[id], 0, NW * 4); LS[id] = {0, 0, 0};
-      gradAll(N, S[id], G, LS[id].data());
-      S[id].clear();
       bar.arrive_and_wait();
-      if (id == 0) { double t = secs() / (hours * 3600); if (t > 1) t = 1; lr = lr1 + (lr0 - lr1) * 0.5 * (1 + std::cos(3.14159265 * t)); it++; for (auto& l : LS) for (int k = 0; k < 3; k++) lsum[k] += l[k]; }
+      gradAll(N, G, LS[id].data());
+      bar.arrive_and_wait();
+      if (id == 0) { double t = secs() / (hours * 3600); if (t > 1) t = 1; lr = lr1 + (lr0 - lr1) * 0.5 * (1 + std::cos(3.14159265 * t)); it++; for (auto& l : LS) for (int k = 0; k < 3; k++) lsum[k] += l[k]; played = 0; nextChunk = 0; }
       bar.arrive_and_wait();
       {
         const size_t a = NW / 64 * id / T * 64, b = id == T - 1 ? NW : NW / 64 * (id + 1) / T * 64;
         double cntAll = 0; for (auto& l : LS) cntAll += l[2]; const float inv = (float)(1 / cntAll);
         const float b1 = 0.9f, b2 = 0.999f, c1 = (float)(1 / (1 - std::pow(0.9, (double)it))), c2 = (float)(1 / (1 - std::pow(0.999, (double)it))), L = (float)lr, ed = (float)std::min(0.9995, 1 - 1.0 / (10 + it));
-        for (size_t i = a; i < b; i++) {
-          float g = 0; for (int k = 0; k < T; k++) g += GR[k][i]; g *= inv;
-          AM[i] = b1 * AM[i] + (1 - b1) * g; AV[i] = b2 * AV[i] + (1 - b2) * g * g;
-          P[i] -= L * (AM[i] * c1) / (std::sqrt(AV[i] * c2) + 1e-8f);
-          EMA[i] = ed * EMA[i] + (1 - ed) * P[i];
+        for (size_t i = a; i < b; i += 1024) {
+          alignas(64) float g[1024]; const int n = (int)std::min<size_t>(1024, b - i); memcpy(g, GR[0] + i, n * 4); for (int k = 1; k < T; k++) vadd(g, GR[k] + i, n);
+          float *m = AM + i, *v = AV + i, *p = P + i, *e = EMA + i;
+          for (int j = 0; j < n; j++) {
+            const float x = g[j] * inv; m[j] = b1 * m[j] + (1 - b1) * x; v[j] = b2 * v[j] + (1 - b2) * x * x;
+            p[j] -= L * (m[j] * c1) / (std::sqrt(v[j] * c2) + 1e-8f); e[j] = ed * e[j] + (1 - ed) * p[j];
+          }
         }
+#ifdef B2_HALF
+        if (N.H) netHalf(P, NINK, W1, W2, W3, a, b);
+#endif
       }
       bar.arrive_and_wait();
       if (id == 0) {
         const double t = secs(); phase = 0; games = gcount;
         if (t > hours * 3600) { stop = true; phase = 1; } else if (t - tEval > evEvery) { phase = 1; tEval = t; }
-        if (it % 4000 == 0) { float* c = newFloats(NW); memcpy(c, EMA, NW * 4); if (POOL.size() < 24) POOL.push_back(c); else { const int k = rand() % 24; free(POOL[k]); POOL[k] = c; } }
+        if (it % 4000 == 0) { float* c = keepOld(EMA); if (POOL.size() < 24) POOL.push_back(c); else { const int k = rand() % 24; free(POOL[k]); POOL[k] = c; } }
         if (phase || t - tLog > 60) { fprintf(lf, "%.0fs it %ld games %ld (%.0f/s) lr %.2g  loss %.4f win %.4f\n", t, it, games, games / t, lr, lsum[0] / lsum[2], lsum[1] / lsum[2]); fflush(lf); lsum[0] = lsum[1] = lsum[2] = 0; tLog = t; }
       }
       bar.arrive_and_wait();
       if (phase) {
-        std::string line;
+        std::string line; if (id == 0) half(EMA); bar.arrive_and_wait();
         for (int e = 0; e < 7; e++) {
           if (id == 0) { evKind = EK[e % 6]; evSwap = e == 6; if (evSwap) evKind = O_STYLE; }
           bar.arrive_and_wait();

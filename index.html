@@ -157,6 +157,7 @@ textarea { width: 100%; min-height: 140px; margin-top: 10px; font-family: var(--
       <summary>紀錄（出問題時複製給 Claude）</summary>
       <div class="actions" style="margin-top:10px">
         <button class="btn small" id="copyBtn" type="button">複製紀錄</button>
+        <button class="btn small" id="handsBtn" type="button" hidden>複製牌局</button>
         <button class="btn small" id="saveBtn" type="button">存下目前畫面</button>
         <button class="btn small" id="badBtn" type="button" hidden>存下讀錯的出牌畫面</button>
       </div>
@@ -340,8 +341,18 @@ function memText(m) {
     return `${SEAT[q]} ${Object.entries(n).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([k, c]) => `${k} ${Math.round(100 * c / m[q].length)}%`).join("、")}`;
   }).join("；");
 }
+// ---------- the last hands played, a line each (live.js handText), after the number of the table they were played at ----------
+// Kept in this browser only: what real players do, to train the AI on once 複製牌局 is pressed and they are passed on.
+const HANDSTORE = "big2-hands", HANDS_KEEP = 400;
+let hands = { v: 1, table: 1, list: [] };
+try { const d = JSON.parse(localStorage.getItem(HANDSTORE) || "null"); if (d && d.v === 1 && Array.isArray(d.list) && d.table > 0) hands = d; } catch (e) {}
+const paintHands = () => { $("handsBtn").hidden = !hands.list.length; $("handsBtn").textContent = `複製牌局（${hands.list.length} 局）`; };
+function keepHands() { try { localStorage.setItem(HANDSTORE, JSON.stringify(hands)); } catch (e) {} paintHands(); }
+paintHands();
 // a hand is over (S: the record of it): what it says about the others is worked out on the threads, for the next hand
 function handEnded(S) {
+  const line = live.handText(S);
+  if (line) { hands.list = hands.list.concat(`${hands.table}|${line}`).slice(-HANDS_KEEP); keepHands(); }
   const P = pool && pool.nn ? live.handOver(S) : null;
   if (!P) return;
   const p = pool;
@@ -352,6 +363,7 @@ function handEnded(S) {
 }
 // the three are others now: they start as anyone here; those who were there go with the people met
 function newTable(why) {
+  hands.table++; keepHands();
   const p = pool, gone = known && known.people ? { 1: [], 2: [], 3: [], fit: {}, people: known.people } : null;
   if (!p || !p.nn) { keepKnown(gone); if (p) p.remember(gone); log(why); return; }
   p.leave().then((m) => { if (p !== pool) return; keepKnown(m); log(`${why}${m && m.people ? `，到現在認識過 ${Math.round(m.people[0])} 位` : ""}`); }).catch((e) => log("換桌出錯：" + ((e && e.message) || e)));
@@ -997,13 +1009,14 @@ $("newBtn").addEventListener("click", () => {
   live.reset(); lastShots = 0; shownTurn = null; swapShown = null; save(); renderTrack();
   log("新的一局（按鈕）"); showIdle();
 });
-$("copyBtn").addEventListener("click", () => {
-  const text = `大老二小助手 ${VERSION}｜${navigator.userAgent}\n模擬設定：出牌 ${simText("play")}｜換牌 ${simText("swap")}\n` + lines.join("\n");
-  const box = $("copyBox");
+function copyText(btn, text, after) {
+  const box = $("copyBox"), was = btn.textContent;
   const fallback = () => { box.hidden = false; box.value = text; box.select(); };
-  try { navigator.clipboard.writeText(text).then(() => { box.hidden = true; $("copyBtn").textContent = "已複製"; setTimeout(() => { $("copyBtn").textContent = "複製紀錄"; }, 3000); }, fallback); }
+  try { navigator.clipboard.writeText(text).then(() => { box.hidden = true; btn.textContent = "已複製"; setTimeout(after || (() => { btn.textContent = was; }), 3000); }, fallback); }
   catch (e) { fallback(); }
-});
+}
+$("copyBtn").addEventListener("click", () => copyText($("copyBtn"), `大老二小助手 ${VERSION}｜${navigator.userAgent}\n模擬設定：出牌 ${simText("play")}｜換牌 ${simText("swap")}\n` + lines.join("\n"), () => { $("copyBtn").textContent = "複製紀錄"; }));
+$("handsBtn").addEventListener("click", () => copyText($("handsBtn"), `大老二小助手 ${VERSION} 牌局 ${hands.list.length} 局\n` + hands.list.join("\n"), paintHands));
 $("badBtn").addEventListener("click", () => {
   if (!badShot) return;
   const c = document.createElement("canvas");
