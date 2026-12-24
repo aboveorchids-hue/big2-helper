@@ -57,12 +57,14 @@
   // numbers (0 the AI's equal or 1 a player of habits, which kind, its thresholds and weights), fit what the plays of each
   // say about its weights, people the same of everyone met before (native/wasm.cpp, search.h Memory and People). Kept
   // until told otherwise; null: nothing.
-  const seatAt = (q) => { const [most, rec, fit] = A.mem, n = 1 + most * rec + fit, x = new Float64Array(E.memory.buffer, E.mem() + 8 * (q - 1) * n, n); return { x, most, rec, fit: 1 + most * rec }; };
+  const seatAt = (q) => { const [most, rec, fit] = A.mem, n = 1 + most * rec + fit, x = new Float64Array(E.memory.buffer, E.mem() + 8 * (q - 1) * n, n); return { x, most, rec, fit: 1 + most * rec, nFit: fit }; };
   const peopleAt = () => { const [most, rec, fit] = A.mem, n = 1 + most * rec + fit, x = new Float64Array(E.memory.buffer, E.mem() + 8 * 3 * n, 4 + fit + 3); return { x, fresh: 4 + fit }; };
+  // (kept in the browser between visits: whatever is not as it should be is left out)
+  const whole = (a, n) => !!a && a.length === n && Array.from(a).every((x) => Number.isFinite(x));
   function put(m) {
     for (let q = 1; q <= 3; q++) {
-      const s = seatAt(q), L = ((m && m[q]) || []).slice(0, s.most), f = m && m.fit && m.fit[q];
-      s.x[0] = L.length; L.forEach((r, i) => s.x.set(r, 1 + i * s.rec)); s.x[s.fit] = 0; if (f) s.x.set(f, s.fit);
+      const s = seatAt(q), L = ((m && m[q]) || []).filter((r) => whole(r, s.rec)).slice(0, s.most), f = m && m.fit && m.fit[q];
+      s.x[0] = L.length; L.forEach((r, i) => s.x.set(r, 1 + i * s.rec)); s.x[s.fit] = 0; if (whole(f, s.nFit)) s.x.set(f, s.fit);
     }
   }
   function take() {
@@ -70,7 +72,7 @@
     for (let q = 1; q <= 3; q++) { const s = seatAt(q); out[q] = Array.from({ length: s.x[0] }, (_, i) => [...s.x.slice(1 + i * s.rec, 1 + (i + 1) * s.rec)]); if (s.x[s.fit]) out.fit[q] = [...s.x.slice(s.fit)]; }
     return out;
   }
-  function remember(mem) { put(mem); const p = peopleAt(); p.x.fill(0); if (mem && mem.people) p.x.set(mem.people); E.remember(); }
+  function remember(mem) { put(mem); const p = peopleAt(); p.x.fill(0); if (mem && whole(mem.people, p.fresh)) p.x.set(mem.people); E.remember(); }
   const known = () => { const p = peopleAt(), m = take(); if (p.x[0]) m.people = [...p.x.slice(0, p.fresh)]; return m; };
   // after a hand (position() given its whole record): what it says about each of the others, `most` ideas each, and how new
   // each looks ({ 1, 2, 3, fit, fresh }); several threads' put together: add
@@ -102,7 +104,8 @@
 
   const run = (count, alive) => go(E.run, count, alive);
   // a swap game before the first play: your 13 cards (ids) and the ways of swapping to compare (ids given, each); swaps
-  // plays `count` more tables for those still in, as run does for plays
+  // deals `count` more tables for those still in, as run does for plays: what the hand is worth to the network when your
+  // first choice comes (points; with ev false the chance of going out first)
   function swapSet(my, gaves, seed, opt) {
     const o = Object.assign({}, SEARCH, opt || {}), x = io(), m = setOf(my);
     x[0] = lo(m); x[1] = hi(m); x[2] = gaves.length;
@@ -110,7 +113,7 @@
     E.aim(o.ev ? 1 : 0, o.bonus); E.tune(o.fit, o.recall, o.near, o.gap);
     return E.swapSet(seed | 0, o.habit);
   }
-  const swaps = (count, alive) => go(E.swaps, count, alive);
+  const swaps = (count, alive) => { const r = go(E.swaps, count, alive), y = io(); r.wins = r.wins.map((x) => x / 1000); r.pts = alive.map((on, i) => (on ? y[64 + i] / 1000 : 0)); return r; };
 
   const api = { files, make, position, plays, run, swapSet, swaps, remember, learn, add, merge, leave, seen, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;

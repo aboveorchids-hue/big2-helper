@@ -28,7 +28,7 @@ static float* g_val = 0;            // results: per play, deal by deal
 #define MAXPLAY 64
 
 EXPORT(io) int* io() { return g_io; }
-EXPORT(knows) int knows(int nin) { return nin == NIN || nin == NIN1; }   // (whether it can run a network with so many features)
+EXPORT(knows) int knows(int nin) { return nin == NINK || nin == NIN || nin == NIN1; }   // (whether it can run a network with so many features)
 // memory for a network of these widths (netSize numbers, as in the file); to be filled in before anything else
 EXPORT(net) float* net(int nin, int w1, int w2, int w3) {
   if (!S) { S = (Search*)take(sizeof(Search)); g_split = (SplitCache*)take(sizeof(SplitCache)); g_val = (float*)take(sizeof(float) * MAXDEALS * MAXPLAY); S->o = SearchOpt(); S->r = Rng(1); S->me = 0; S->nh = 0; }
@@ -111,13 +111,15 @@ EXPORT(seen) void seen() {
 EXPORT(plays) int plays() {
   g_n = g_io[0]; if (g_n > MAXC - 1) g_n = MAXC - 1;
   for (int i = 0; i < g_n; i++) { const int a = 1 + 4 * i; g_play[i] = mk(setAt(a + 2), g_io[a], g_io[a + 1]); }
-  static float out[2 * MAXC]; netPlays(S->N, S->g, S->me, g_play, g_n, out);
+  static float out[2 * MAXC]; netPlays(S->N, S->g, S->me, g_play, g_n, out, about(*S));
   for (int i = 0; i < g_n; i++) { g_io[2 * i] = (int)(out[2 * i] * 1000); g_io[2 * i + 1] = (int)(1e6 / (1 + B2_EXP(-(double)out[2 * i + 1]))); }
   return g_n;
 }
 // a swap game before the first play: io = [your 13 cards (2), how many ways of swapping, each: the cards given (2)]. swaps
-// then plays `count` tables for each way still in (as run does for plays): the others' hands at random, each giving some
-// loose low cards or none, all of it shuffled and dealt back, and the hand played out by the network at every seat
+// then deals `count` tables for each way still in (as run does for plays): the others' hands at random, each giving some
+// loose low cards or none, all of it shuffled and dealt back; vals: what the hand is worth then (handWorth: points, or with
+// the aim of going out first the chance of it), io: the chances of going out first added up, from io[MAXPLAY] on the
+// points, both x 1000
 static u64 g_mine = 0, g_gave[MAXPLAY];
 EXPORT(swapSet) int swapSet(int seed, double habit) {
   g_mine = setAt(0); g_n = g_io[2] < MAXPLAY ? g_io[2] : MAXPLAY; for (int i = 0; i < g_n; i++) g_gave[i] = setAt(3 + 2 * i);
@@ -126,7 +128,7 @@ EXPORT(swapSet) int swapSet(int seed, double habit) {
 EXPORT(swaps) int swaps(int count, int aliveLo, int aliveHi) {
   if (count > MAXDEALS) count = MAXDEALS;
   const u64 alive = (u64)(u32)aliveLo | (u64)(u32)aliveHi << 32; Rng& r = S->r;
-  for (int i = 0; i < g_n; i++) g_io[i] = 0;
+  double won[MAXPLAY] = {0}, pts[MAXPLAY] = {0};
   for (int d = 0; d < count; d++) {
     u8 k[39]; int n = 0; for (u64 x = ALL52 & ~g_mine; x; x &= x - 1) k[n++] = (u8)lowBit(x);
     for (int i = 38; i > 0; i--) { const int j = r.below(i + 1); const u8 t = k[i]; k[i] = k[j]; k[j] = t; }
@@ -137,9 +139,10 @@ EXPORT(swaps) int swaps(int count, int aliveLo, int aliveHi) {
     for (int i = 0; i < g_n; i++) if (alive >> i & 1) {
       u64 x[4] = {h[0], h[1], h[2], h[3]}; gave[0] = g_gave[i]; Rng m(mix); swapCards(x, gave, m);
       int cur = 0; for (int q = 0; q < 4; q++) if (x[q] & 1) cur = q;
-      Game g; newGame(g, x, cur, 1); g_val[i * MAXDEALS + d] = (float)playOutNet(*S, g); if (g.winner == S->me) g_io[i]++;
+      Game g; newGame(g, x, cur, 1); double w; const double v = handWorth(*S, g, &w); g_val[i * MAXDEALS + d] = (float)(S->o.ev ? v : w); won[i] += w; pts[i] += v;
     }
   }
+  for (int i = 0; i < g_n; i++) { g_io[i] = (int)(won[i] * 1000 + 0.5); g_io[MAXPLAY + i] = (int)(pts[i] * 1000); }
   return count;
 }
 // `count` deals for the plays whose bit is set in alive (the first MAXPLAY plays; two halves): vals[play * MAXDEALS + deal]

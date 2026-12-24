@@ -28,7 +28,7 @@ static NetFile loadNet(const std::string& path) {
   static std::map<std::string, NetFile> seen; static std::mutex mu; std::lock_guard<std::mutex> l(mu);
   auto it = seen.find(path); if (it != seen.end()) return it->second;
   FILE* f = fopen(path.c_str(), "rb"); int h[6];
-  if (!f || fread(h, 4, 6, f) != 6 || h[0] != 0x32473243 || (h[1] != NIN && h[1] != NIN1)) { fprintf(stderr, "bad net %s\n", path.c_str()); exit(1); }
+  if (!f || fread(h, 4, 6, f) != 6 || h[0] != 0x32473243 || (h[1] != NINK && h[1] != NIN && h[1] != NIN1)) { fprintf(stderr, "bad net %s\n", path.c_str()); exit(1); }
   const size_t n = netSize(h[1], h[2], h[3], h[4]); float* m = (float*)aligned_alloc(64, (n * 4 + 127) / 64 * 64);
   if (fread(m, 4, n, f) != n) { fprintf(stderr, "short net %s\n", path.c_str()); exit(1); } fclose(f);
   NetFile r{std::shared_ptr<float>(m, free), h[1], h[2], h[3], h[4]}; seen[path] = r; return r;
@@ -56,12 +56,12 @@ static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& in
     static std::atomic<long> okn{0}, bad{0}; bool good = S.nh == (int)c.hist.size() && same1(S.g, g); for (int k = 0; good && k < S.nh; k++) good = same1(S.h[k].g, c.hist[k].g) && same(S.h[k].m, c.hist[k].m);
     (good ? okn : bad)++; if ((okn + bad) % 1000 == 0) fprintf(stderr, "history: %ld the same, %ld not\n", (long)okn, (long)bad);
   }
-  searchInit(S, seed); if (h.num("told", 0) > 0) { S.fixWho = c.fixWho; S.fixHab = c.fixHab; } S.o.recall = h.num("recall", 0.85); S.mem = c.mem; S.people = c.people;
+  searchInit(S, seed); if (h.num("told", 0) > 0) { S.fixWho = c.fixWho; S.fixHab = c.fixHab; } S.o.recall = h.num("recall", 0.85); S.o.know = (int)h.num("know", 1); S.mem = c.mem; S.people = c.people;
   Combo C[MAXC]; float out[2 * MAXC]; int n = fastCands(g, 0, C); Combo ob;
   if (obviousC(g, 0, C, n, ob)) return ob;
   if (g.last.type != T_PASS) C[n++] = PASS();
   if (n == 1) return C[0];
-  netPlays(S.N, g, 0, C, n, out);
+  netPlays(S.N, g, 0, C, n, out, about(S));
   // the most promising plays by the network
   std::vector<int> ord(n); for (int i = 0; i < n; i++) ord[i] = i;
   // (win=1: going out first counted as 20 points and nothing else; bonus=N: N points more for it)
@@ -111,7 +111,11 @@ static Combo heroMove(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info
     if (obvious(g, 0, c.L, ob)) return ob; int n = c.L.n; for (int i = 0; i < n; i++) C[i] = c.L.a[i]; if (g.last.type != T_PASS) C[n++] = PASS(); if (n == 1) return C[0]; netPlays(S.N, g, 0, C, n, out);
     int b = 0; for (int i = 1; i < n; i++) if (out[2 * i] > out[2 * b]) b = i; return C[b];
   }
-  if (h.name == "nn") { Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); Rng r(1); const Combo m = netMove(S.N, g, 0, S.w, r, 0, h.num("win", 0) > 0 ? 0 : 1, h.num("bonus", 0)); return h.o.count("suits") ? bestSuits(S.N, g, 0, m) : m; }
+  if (h.name == "nn") {
+    Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); Rng r(1); const float* off = 0;
+    if (c.mem) { S.me = 0; searchInit(S, seed); S.o.know = (int)h.num("know", 1); S.mem = c.mem; off = about(S); }   // (what is known of the others, for a network that asks)
+    const Combo m = netMove(S.N, g, 0, S.w, r, 0, h.num("win", 0) > 0 ? 0 : 1, h.num("bonus", 0), off); return h.o.count("suits") ? bestSuits(S.N, g, 0, m, 0, off) : m;
+  }
   if (h.name == "search") return searchPick(h, g, c, seed, info);
   // b37: the page's advice before the network (神幣優先, its settings; max: the most deals, 3000 there)
   genLegal(g, 0, c.L); List& L = c.L;
@@ -147,7 +151,9 @@ static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppN
   if (c.mem) {   // (the hand is over: what it says about the three)
     Search& S = *c.S; int count[4]; for (int q = 0; q < 4; q++) count[q] = std::max(1, cnt(g, q)); const u64 mine = g.hand[0] ? g.hand[0] : 0;
     netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); S.me = 0; searchPrep(S, mine, count, c.ev.data(), (int)c.ev.size(), g.swap, PASS(), -1, 0, false, g.played);
-    searchInit(S, seed + rot); S.mem = c.mem; S.people = c.people; S.o.recall = h.num("recall", 0.85); S.o.habit = h.num("habit", 0); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 400); S.o.gap = (int)h.num("lgap", 100); static thread_local Learned got; searchLearn(S, got, 48); memoryAdd(*c.mem, c.people, got, S.o.turn);
+    searchInit(S, seed + rot); S.mem = c.mem; S.people = c.people; S.o.recall = h.num("recall", 0.85); S.o.habit = h.num("habit", 0); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 400); S.o.gap = (int)h.num("lgap", 100);
+    if (h.num("cards", 0) > 0) { searchKnow(S); FitSeen e; for (int q = 1; q < 4; q++) { fitLearn(S, q, &g.hand[q], 1, S.post[q], e); fitAdd(c.mem->fit[q], e); } }   // (cards=1: their weights only, told what they held: quick)
+    else { static thread_local Learned got; searchLearn(S, got, 48); memoryAdd(*c.mem, c.people, got, S.o.turn); }
   }
   return {pointsFor(g, 0), g.winner == 0};
 }

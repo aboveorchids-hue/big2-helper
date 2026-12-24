@@ -5,7 +5,7 @@
 // plays are dropped and the time limit looked at about that often.
 (function (root) {
   "use strict";
-  const ROUND_MS = 150, EPS = 0.3, SWAP_KEEP = 40;
+  const ROUND_MS = 150, EPS = 0.3, SWAP_KEEP = 62, SWAP_EPS = 0.1;
 
   // what kind of play: its type and how many of each rank
   const kindOf = (c) => c.type + ":" + c.set.map((m) => (m & 1) + (m >> 1 & 1) + (m >> 2 & 1) + (m >> 3)).join("");
@@ -117,10 +117,11 @@
     // ---- with the network (nn.js) ----
     // deals (or tables) in rounds, shared among the threads, for things to choose from (n of them, prior[i] what the
     // network thinks of each at once): one falls out once it is clearly behind; stops when one is left, at `max`, or when
-    // the time is up. ask1(worker, i, count, alive, round): one thread's share. aim: { ev, bonus }.
-    async function race(my, n, prior, priorN, A, aim, hold, ask1) {
+    // the time is up. ask1(worker, i, count, alive, round): one thread's share. aim: { ev, bonus }. whole: the results are
+    // games played to the end (points), not what the network says.
+    async function race(my, n, prior, priorN, A, aim, hold, ask1, whole, eps) {
       const t0 = Date.now(), vals = Array.from({ length: n }, () => []), wins = new Array(n).fill(0), pts = new Array(n).fill(0), sum = new Array(n).fill(0), alive = new Array(n).fill(true);
-      const val1 = (s) => (aim.ev ? s + (s > 0 ? aim.bonus : 0) : s > 0 ? 1 : 0);
+      const val1 = whole ? (s) => (aim.ev ? s + (s > 0 ? aim.bonus : 0) : s > 0 ? 1 : 0) : (s) => s;
       let done = 0, round = 0, size = workers.length * 8, shift = 0;
       // (the network's own values count as priorN deals, moved by the same amount for all to where the simulated ones are)
       const val = (i) => (priorN && prior ? (sum[i] + priorN * (prior[i] + shift)) / (vals[i].length + priorN) : sum[i] / Math.max(1, vals[i].length));
@@ -133,7 +134,7 @@
         const outs = await Promise.all(share.map((k, i) => (k > 0 ? ask1(workers[i], i, k, alive, round) : null)));
         if (my !== gen) return null;
         let got = 0;
-        for (const o of outs) if (o) { got += o.n; for (let i = 0; i < n; i++) if (alive[i]) { wins[i] += o.wins[i]; for (const s of o.vals[i]) { const v = val1(s); vals[i].push(v); sum[i] += v; pts[i] += s; } } }
+        for (const o of outs) if (o) { got += o.n; for (let i = 0; i < n; i++) if (alive[i]) { wins[i] += o.wins[i]; if (o.pts) pts[i] += o.pts[i]; for (const s of o.vals[i]) { const v = val1(s); vals[i].push(v); sum[i] += v; if (!o.pts) pts[i] += s; } } }
         done += got; round++;
         size = Math.max(workers.length * 4, Math.min(workers.length * 4000, Math.round(got * ROUND_MS / Math.max(1, Date.now() - r0))));
         if (prior) { let k = 0; shift = 0; for (let i = 0; i < n; i++) if (alive[i]) { shift += sum[i] / vals[i].length - prior[i]; k++; } shift /= k; }
@@ -144,8 +145,8 @@
             let s1 = 0, s2 = 0;
             for (let j = 0; j < m; j++) { const dd = vals[b][j] - vals[i][j]; s1 += dd; s2 += dd * dd; }
             const md = s1 / m, se = Math.sqrt(Math.max(1e-12, s2 / m - md * md) / m);
-            // (or when it could be better by EPS points at most: not worth more time)
-            if (val(b) - val(i) > A.z * se * m / (m + (prior ? priorN : 0)) - (aim.ev ? EPS : EPS / 50)) alive[i] = false;
+            // (or when it could be better by eps points at most: not worth more time)
+            if (val(b) - val(i) > A.z * se * m / (m + (prior ? priorN : 0)) - (aim.ev ? eps : eps / 50)) alive[i] = false;
           }
           if (alive.filter((on, i) => on && (i === b || !hold(i))).length <= 1) break;
         }
@@ -180,37 +181,37 @@
       if (pol.keep && !K.some((i) => pol.keep(C[i]))) { const i = order.find((j) => pol.keep(C[j])); if (i != null) K.push(i); }
       const D = K.map((i) => C[i]), pos = `play${++posNo}`;
       const r = D.length > 1 ? await race(my, D.length, K.map((i) => worth[i]), pol.prior == null ? 60 : pol.prior, pol.adapt, aim, () => false,
-        (w, i, count, alive) => ask(w, { kind: "nn", pos, P, mem, C: D, seed: (seed + i * 104729) >>> 0, opt, count, alive })) : { best: 0, alive: [true], wins: [Q[K[0]].win], n: [1], pts: [Q[K[0]].pts] };
+        (w, i, count, alive) => ask(w, { kind: "nn", pos, P, mem, C: D, seed: (seed + i * 104729) >>> 0, opt, count, alive }), true, EPS) : { best: 0, alive: [true], wins: [Q[K[0]].win], n: [1], pts: [Q[K[0]].pts] };
       if (!r) return null;
       return { card: D[r.best], stats: D.map((c, i) => ({ card: c, wins: r.wins[i], pts: r.pts[i], n: r.n[i], out: !r.alive[i], net: Q[K[i]] })), pref: C[order[0]], ms: Date.now() - t0, deals: Math.max(...r.n), threads: workers.length, nn: true };
     }
-    // the swap advice (as runSwap returns it): every one of the 378 ways of swapping played out on the same few tables
-    // first (more of them while there is time), then the best SWAP_KEEP and not swapping raced to the end
+    // the swap advice (as runSwap returns it): every one of the 378 ways of swapping on the same few tables first (more of
+    // them while there is time), then the best SWAP_KEEP and not swapping raced to the end
     async function runSwapNN(myIds, opts) {
       const mine = ++gen, t0 = Date.now(), S = root.B2Swap, my = myIds.slice().sort((a, b) => a - b);
       if (my.length !== 13) return null;
       const aim = { ev: opts.aim !== "win", bonus: 0 }, budget = opts.budget || 6000, base = opts.seed != null ? opts.seed >>> 0 : S.hashIds(my);
       const all = S.choices(my, 3).map((gave) => ({ gave, sum: 0, n: 0 })), parts = [];
       for (let i = 0; i < all.length; i += 63) parts.push(all.slice(i, i + 63));
-      for (let pass = 0; pass < 6; pass++) {
+      for (let pass = 0; pass < 4; pass++) {
         const t1 = Date.now(), jobs = parts.slice(), id = ++posNo;
         await Promise.all(workers.map(async (w) => {
           for (let p; (p = jobs.pop()) && mine === gen; ) {
             // (the same seed for every part: the same tables for every way of swapping)
             const r = await ask(w, { kind: "nnSwap", mem, pos: `first${id}-${p[0].gave.join()}`, my, gaves: p.map((x) => x.gave), seed: (base + pass * 7919) >>> 0, opt: aim, count: 16, alive: p.map(() => true) });
-            p.forEach((x, i) => { for (const v of r.vals[i]) x.sum += aim.ev ? v : v > 0 ? 1 : 0; x.n += r.n; });
+            p.forEach((x, i) => { for (const v of r.vals[i]) x.sum += v; x.n += r.n; });
           }
         }));
         if (mine !== gen) return null;
-        if (Date.now() - t0 + (Date.now() - t1) > budget * 0.3) break;
+        if (Date.now() - t0 + (Date.now() - t1) > budget * 0.25) break;
       }
-      const none = all.find((x) => !x.gave.length), top = all.filter((x) => x !== none).sort((a, b) => b.sum / b.n - a.sum / a.n).slice(0, SWAP_KEEP);
-      const G = [none].concat(top).map((x) => x.gave), pos = `swap${++posNo}`;
-      const r = await race(mine, G.length, null, 0, Object.assign({}, opts.adapt, { budget: Math.max(500, budget - (Date.now() - t0)) }), aim, (i) => !G[i].length,
-        (w, i, count, alive) => ask(w, { kind: "nnSwap", mem, pos, my, gaves: G, seed: (base + 1000003 + i * 104729) >>> 0, opt: aim, count, alive }));
+      const none = all.find((x) => !x.gave.length), top = all.filter((x) => x !== none).sort((a, b) => b.sum / b.n - a.sum / a.n).slice(0, SWAP_KEEP), K = [none].concat(top);
+      const G = K.map((x) => x.gave), pos = `swap${++posNo}`;
+      const r = await race(mine, G.length, K.map((x) => x.sum / x.n), none.n, Object.assign({}, opts.adapt, { budget: Math.max(500, budget - (Date.now() - t0)) }), aim, (i) => !G[i].length,
+        (w, i, count, alive) => ask(w, { kind: "nnSwap", mem, pos, my, gaves: G, seed: (base + 1000003 + i * 104729) >>> 0, opt: aim, count, alive }), false, SWAP_EPS);
       if (!r) return null;
-      const res = G.map((gave, i) => ({ gave, pts: r.pts[i], wins: r.wins[i], n: r.n[i], out: !r.alive[i] })), v = (x) => (aim.ev ? x.pts : x.wins / Math.max(1, x.n));
-      res.sort((a, b) => b.n - a.n || v(b) - v(a) || a.gave.length - b.gave.length);
+      const res = G.map((gave, i) => ({ gave, pts: r.pts[i], wins: r.wins[i], n: r.n[i], out: !r.alive[i], best: i === r.best })), v = (x) => (aim.ev ? x.pts : x.wins / Math.max(1, x.n));
+      res.sort((a, b) => b.best - a.best || b.n - a.n || v(b) - v(a) || a.gave.length - b.gave.length);
       return { best: res[0], list: res, none: res.find((x) => !x.gave.length), ms: Date.now() - t0, threads: workers.length, nn: true };
     }
     const remember = (m) => { mem = m; learning = Promise.resolve(m); };   // (null: nothing known)

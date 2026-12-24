@@ -4,10 +4,12 @@
 // Run: node test/match.js <deals> <opponents> <strategy> [strategy ...]
 //   opponents: smart | s | mix | noisy | greedy | pimc (see oppPolicy below)
 //   strategy:  ai, the page's advice (the network's search, through pool.js as on the page; ai:max=600,ms=6000,close=0,
-//              dir=<folder with big2.wasm and net.bin>) | smart | s | pimc, with options after a colon (see heroMove below), e.g. pimc:deals=600,cand=8
+//              memory=1 (what it learns of the others is kept from game to game, see SESSION), dir=<folder with big2.wasm and net.bin>) | smart | s | pimc, with options after a colon (see heroMove below), e.g. pimc:deals=600,cand=8
 //              s:wf=<weights.json> plays the weighted-feature player with other weights; swap=none|auto|advice in swap
 //              games; any other name is played by the advice function in --adv=<file> (its `advise`, given the options)
-// Env: SEED (first deal), JOBS (processes, default the number of cores), SWAP=1 (each deal starts with a swap)
+// Env: SEED (first deal), JOBS (processes, default the number of cores), SWAP=1 (each deal starts with a swap), SESSION=5
+// (the same three opponents for 5 deals, 20 games, in a row), SAVE=<file> (the first strategy's games, as native/match.cpp's
+// file: reads them)
 // Prints each strategy's points per game (± standard error over deals), how often it goes out first and how often it loses
 // 20 points or more, and, from the second on, the differences from the first on the same deals (points, going out first).
 "use strict";
@@ -89,7 +91,8 @@ async function aiMove(g, h, seed, info) {
   const P = { my: B.toIds(g.hand[0]), counts: g.hand.map(B.count), swap: !!g.swap, last: g.last.type === B.T_PASS ? null : g.last, lastP: g.lastP, passed: [1, 2, 3].filter((q) => g.passed >> q & 1), first: g.first, played: B.toIds(g.played),
     events: g.log.map((e) => ({ s: e.p, c: B.toIds(e.m.set), n: B.count(e.m.set) })) };
   const close = h.close || 0, H = g.hand[0], keep = close > 0 ? (c) => c.type === B.T_PASS || B.keepPlays(H, [c], false).length > 0 : null;
-  const r = await POOLS.get(dir).runNN(P, C, { seed, ev: h.aim !== "win", winBonus: h.bonus || 0, adapt: { z: h.z || 2.5, min: h.min || 300, max: h.max || 20000, budget: h.ms || 6000 }, maxCand: h.cand || 8, keep });
+  info.pool = POOLS.get(dir);
+  const r = await info.pool.runNN(P, C, { seed, ev: h.aim !== "win", winBonus: h.bonus || 0, adapt: { z: h.z || 2.5, min: h.min || 300, max: h.max || 20000, budget: h.ms || 6000 }, maxCand: h.cand || 8, keep });
   info.deals += r.deals; info.dec++;
   return close > 0 ? B.preferKeep(H, r.stats, r.card, close) : r.card;
 }
@@ -125,10 +128,10 @@ function heroMove(g, h, seed, info) {
 }
 
 // one game: the deal's hands rotated so you get hand `rot`; returns { pts, win, left, info }
-async function playGame(dealSeed, rot, hero, oppKind, swapPlan) {
+async function playGame(dealSeed, rot, hero, oppKind, swapPlan, table) {
   let hands = dealHands(dealSeed);
   hands = [0, 1, 2, 3].map((q) => hands[(q + rot) & 3]);
-  const pols = [null, 1, 2, 3].map((q) => (q ? oppPolicy(oppKind, q, dealSeed * 4 + rot) : null));
+  const pols = [null, 1, 2, 3].map((q) => (q ? oppPolicy(oppKind, q, table != null && oppKind === "mix" ? table : dealSeed * 4 + rot) : null));
   if (swapPlan) hands = swapPlan(hands, dealSeed, rot);
   const g = B.newGame(hands, hands.findIndex((h) => B.has(h, 0)));
   const info = { deals: 0, dec: 0 };
@@ -142,6 +145,8 @@ async function playGame(dealSeed, rot, hero, oppKind, swapPlan) {
     g.log.push({ p, m, last: g.last, n: B.count(g.hand[p]), top: B.dingDa(g, p) });
     B.applyMove(g, m);
   }
+  if (hero.memory && info.pool) await info.pool.learn({ my: B.toIds(g.hand[0]), counts: g.hand.map(B.count), swap: g.swap, last: null, lastP: -1, passed: [], first: false, played: B.toIds(g.played),
+    events: g.log.map((e) => ({ s: e.p, c: B.toIds(e.m.set), n: B.count(e.m.set) })) }, (dealSeed + rot) >>> 0);
   return { pts: B.pointsFor(g, 0), win: g.winner === 0 ? 1 : 0, left: B.count(g.hand[0]), info };
 }
 
@@ -152,8 +157,13 @@ async function runRange(job) {
   let swapPlans = null;
   if (job.swap) swapPlans = heroes.map((h) => makeSwapPlan(h));
   for (let d = job.from; d < job.to; d++) {
-    const seed = (job.seed + d * 2654435761) >>> 0;
-    for (let rot = 0; rot < 4; rot++) for (let i = 0; i < heroes.length; i++) { const r = await playGame(seed, rot, heroes[i], job.opp, swapPlans && swapPlans[i]); out[i].push([r.pts, r.win, r.info.deals, r.info.dec]); }
+    // (with a memory: a strategy's games of a table one after the other)
+    if (job.session && (d - job.from) % job.session) continue;
+    const E = Math.min(job.to, d + (job.session || 1)), table = Math.floor(d / (job.session || 1));
+    for (let i = 0; i < heroes.length; i++) {
+      for (const p of POOLS.values()) p.remember(null);
+      for (let e = d; e < E; e++) { const s1 = (job.seed + e * 2654435761) >>> 0; for (let rot = 0; rot < 4; rot++) { const r = await playGame(s1, rot, heroes[i], job.opp, swapPlans && swapPlans[i], job.session ? table : null); out[i].push([r.pts, r.win, r.info.deals, r.info.dec]); } }
+    }
   }
   return out;
 }
@@ -180,21 +190,22 @@ if (require.main !== module) {
   const adv = (process.argv.find((a) => a.startsWith("--adv=")) || "").slice(6) || null;
   const deals = +(args[0] || 50), opp = args[1] || "smart", heroes = args.slice(2);
   if (!heroes.length) heroes.push("s", "pimc");
-  const seed = +(process.env.SEED || 1), jobs = +(process.env.JOBS || os.cpus().length), swap = process.env.SWAP === "1";
+  const seed = +(process.env.SEED || 1), jobs = +(process.env.JOBS || os.cpus().length), swap = process.env.SWAP === "1", session = +(process.env.SESSION || 0);
   const t0 = Date.now();
-  const per = Math.ceil(deals / jobs), parts = [];
+  const per = Math.ceil(deals / jobs / (session || 1)) * (session || 1), parts = [];
   for (let j = 0; j < jobs; j++) {
     const from = j * per, to = Math.min(deals, from + per);
     if (from >= to) continue;
     parts.push(new Promise((res, rej) => {
       const w = fork(__filename, ["--worker"]);
       w.on("message", res); w.on("error", rej);
-      w.send({ from, to, seed, opp, heroes, adv, swap });
+      w.send({ from, to, seed, opp, heroes, adv, swap, session });
     }));
   }
   Promise.all(parts).then((rs) => {
     const all = heroes.map((h, i) => [].concat(...rs.map((r) => r[i])));
     const n = all[0].length;
+    if (process.env.SAVE) { const b = Buffer.alloc(96 + 16 * n); b.write(`${opp.slice(0, 60)}|${seed}|${swap ? "swap" : ""}${session ? `|session ${session}` : ""}`, 0, "latin1"); all[0].forEach((x, i) => { b.writeDoubleLE(x[0], 96 + 16 * i); b.writeDoubleLE(x[1], 104 + 16 * i); }); require("fs").writeFileSync(process.env.SAVE, b); }
     const mean = (a) => a.reduce((s, x) => s + x, 0) / a.length;
     const sd = (a) => { const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) * (x - m), 0) / Math.max(1, a.length - 1)); };
     console.log(`${deals} deals x 4 seats = ${n} games, opponents ${opp}${swap ? ", swap games" : ""}, ${((Date.now() - t0) / 1000).toFixed(0)} s`);

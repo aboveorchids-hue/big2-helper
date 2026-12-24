@@ -46,7 +46,9 @@ enum {
   F_SKIP = NIN1,            // ranks each of the others passed over when beating a single, a pair (3 x 26)
   F_LEAD = F_SKIP + 78,     // the last single, the last pair each of them led with (3 x 26)
   F_O5 = F_LEAD + 78,       // ranks in the five-card plays each of them made (3 x 13)
-  NIN = F_O5 + 39
+  NIN = F_O5 + 39,
+  NKN = 21,                 // what is known of how each of the others plays, from the hands before: so many numbers each,
+  NINK = NIN + 3 * NKN      // not yes or no but how much (0: nothing known; search.h knowOf); networks before knew no such thing
 };
 #define MAXF 256
 static inline int bucketUp(int n) { return n <= 4 ? n : n <= 6 ? 5 : n <= 9 ? 6 : 7; }      // 0 1 2 3 4 5-6 7-9 10+
@@ -258,12 +260,20 @@ static inline void netSum(const Net& N, float* acc, const u16* f, int n, const u
   }
 }
 
-// the value of each play C[0..n) for seat p to move: out[2*i] points, out[2*i+1] log-odds of going out first
-static inline void netPlays(const Net& N, const Game& g, int p, const Combo* C, int n, float* out) {
+// what is known of the others (z: NKN numbers for the seat after you, the next, the next) as an addition to the first
+// layer's sums, the same for the whole hand; false: nothing to add
+static inline bool netKnow(const Net& N, const float* z, float* off) {
+  bool any = false; if (N.nin < NINK) return false;
+  __builtin_memset(off, 0, sizeof(float) * N.w1);
+  for (int k = 0; k < 3 * NKN; k++) if (z[k] != 0) { any = true; vf* X = (vf*)off; const vf* Y = (const vf*)(N.A + (size_t)(NIN + k) * N.w1); const vf t = z[k] - (vf){}; for (int i = 0; i < N.w1 / VL; i++) X[i] += t * Y[i]; }
+  return any;
+}
+// the value of each play C[0..n) for seat p to move: out[2*i] points, out[2*i+1] log-odds of going out first (off: netKnow's)
+static inline void netPlays(const Net& N, const Game& g, int p, const Combo* C, int n, float* out, const float* off = 0) {
   alignas(VB) float base[MAXW], acc[MAXW];
   u16 f[MAXF]; const u64 H = g.hand[p];
   __builtin_memcpy(base, N.a, sizeof(float) * N.w1);
-  { int k = stateFeats(g, p, f, N.nin); k += handFeats(H, f + k); netSum(N, base, f, k); }
+  { int k = stateFeats(g, p, f, N.nin); k += handFeats(H, f + k); netSum(N, base, f, k); if (off) vadd(base, off, N.w1); }
   for (int i = 0; i < n; i++) {
     __builtin_memcpy(acc, base, sizeof(float) * N.w1);
     // your hand less the cards played
