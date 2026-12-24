@@ -49,6 +49,7 @@ struct SearchOpt {
   double recall = 0.85;   // how likely it is still the player remembered (see Memory)
   double turn = 0.5;      // (after a hand: someone else sits there when more of the ideas than this are new ones)
   double near = 0.08;     // how far such a player's weights may be from those remembered
+  double step = 0;        // ... and how often one of the numbers of the other kinds is one more or less
   double away = 0.05;     // of those: someone away, the game playing for them
   double hslip = 0.2;     // the chance that such a player does something else for once
   double hplay = 0;       // the same in the simulated games (it then plays as the network might, temperature 2)
@@ -195,6 +196,7 @@ static int drawType(Search& S, int q, Habit& h, i8& old) {
     const int i = S.r.below(n); old = 1; if (!M->who[q][i]) return 0;
     h = M->hab[q][i]; if (h.kind == H_FIT) { drawFit(S.r, S.post[q], h); return 1; }
     if (h.kind == H_S && S.r.below(2)) for (int k = 0; k < NF; k++) h.w[k] *= 1 + S.o.near * bell(S.r);   // (a little different, or they would soon all be the same)
+    if (S.o.step > 0 && (h.kind == H_SMART || h.kind == H_SAVER || h.kind == H_BULLY) && S.r.uni() < S.o.step) { const int k = S.r.below(3); i8& v = !k ? h.sp.hold2 : k == 1 ? h.sp.holdTop : h.sp.dangerN; v = (i8)(v + (S.r.below(2) ? 1 : -1)); if (v < 1) v = 1; }
     return 1;
   }
   const double u = S.r.uni(); if (u < S.share[0]) return 0;
