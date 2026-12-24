@@ -3,20 +3,12 @@
 //
 // The others' hands: drawn so that a hand is as likely as the network makes the plays and passes that seat has made with
 // it (its other choices then were known too). Drawn by Markov chain: cards are exchanged between two seats, or kept as
-// they were, by how much better or worse the new hands explain everything seen.
+// they were, by how much better or worse the new hands explain everything seen. What kind of player each of them is goes
+// the same way: the network's equal, or one of the hand-written kinds with its own habits (habits.h).
 // No C++ library here (WebAssembly).
 #pragma once
 #include "net.h"
-
-#ifdef __wasm__
-extern "C" { double js_exp(double); double js_log(double); }
-#define B2_EXP js_exp
-#define B2_LOG js_log
-#else
-#include <math.h>
-#define B2_EXP exp
-#define B2_LOG log
-#endif
+#include "habits.h"
 
 // the network's own play for seat p (its best, or with temp > 0 one of the near best at random)
 struct Scratch { Combo C[MAXC]; float out[2 * MAXC]; };
@@ -39,6 +31,8 @@ struct SearchOpt {
   double beta = 1.0;      // how far to trust what their plays say (0: not at all, every deal as likely)
   double oppTemp = 0;     // the others' plays in the simulated games: the network's best (0) or one of the near best
   int stop = 0;           // > 0: a simulated game ends at your stop-th choice after this play, worth what the network says then
+  double habit = 0;       // how likely, before anything is seen, one of the others is a player of habits
+  double hslip = 0.2;     // the chance that such a player does something else for once
   int chains = 8, burn = 60, thin = 8;
 };
 #define MAXH 120
@@ -47,12 +41,14 @@ struct Search {
   Net N; SearchOpt o; Game g; int me;
   int nh; Seen h[MAXH];
   int nc; u64 ch[32][4]; double lw[32][4]; int at; bool ready;
+  i8 who[32][4]; Habit hab[32][4];                // each chain's idea of each seat: 0 the network's equal, 1 a player of habits hab
+  List L; int cc;                                 // (cc: the chain the deal being played out came from)
   Scratch w; Rng r{1};
   long evals;
 };
 
 // how well hand H (now) for seat q explains its plays so far
-static double explain(Search& S, int q, u64 H) {
+static double explain(Search& S, int q, u64 H, const Habit* hb) {
   double s = 0;
   for (int k = 0; k < S.nh; k++) {
     if (S.h[k].g.cur != q) continue;
@@ -63,6 +59,7 @@ static double explain(Search& S, int q, u64 H) {
     else {
       if (t.last.type != T_PASS) S.w.C[n++] = PASS();
       if (n == 1) p = 1;
+      else if (hb) { genLegal(t, q, S.L); const Combo c = habitChoice(t, q, S.L, *hb); p = c.type == m.type && countsKey(c.set) == countsKey(m.set) ? 1 : 0; }
       else {
         netPlays(S.N, t, q, S.w.C, n, S.w.out); S.evals += n;
         const u64 mk = countsKey(m.set); int at = -1; double b = -1e9, z = 0;
@@ -72,19 +69,31 @@ static double explain(Search& S, int q, u64 H) {
       }
     }
     t.hand[q] = keep;
-    s += B2_LOG((1 - S.o.slip) * p + S.o.slip / (n < 2 ? 2 : n));
+    const double sl = hb ? S.o.hslip : S.o.slip;
+    s += B2_LOG((1 - sl) * p + sl / (n < 2 ? 2 : n));
   }
   return s * S.o.beta;
 }
+// (hands[me]: the cards left over, when more cards have not been seen than the others hold: some were played unread)
 static void randomDeal(Search& S, u64* hands) {
   u8 d[52]; int n = 0; for (u64 x = ALL52 & ~S.g.hand[S.me] & ~S.g.played; x; x &= x - 1) d[n++] = (u8)lowBit(x);
   for (int i = n - 1; i > 0; i--) { const int j = S.r.below(i + 1); const u8 t = d[i]; d[i] = d[j]; d[j] = t; }
-  int k = 0; for (int q = 0; q < 4; q++) { if (q == S.me) { hands[q] = S.g.hand[q]; continue; } hands[q] = 0; for (int i = cnt(S.g, q); i > 0 && k < n; i--) hands[q] |= 1ull << d[k++]; }
+  int k = 0; for (int q = 0; q < 4; q++) { hands[q] = 0; if (q != S.me) for (int i = cnt(S.g, q); i > 0 && k < n; i--) hands[q] |= 1ull << d[k++]; }
+  while (k < n) hands[S.me] |= 1ull << d[k++];
 }
-// one step of a chain: 1 to 3 cards exchanged between two of the others
+// one step of a chain: 1 to 3 cards exchanged between two of the others (or one of them and the cards left over)
 static void chainStep(Search& S, int c) {
-  u64* H = S.ch[c];
-  int a = (S.me + 1 + S.r.below(3)) & 3, b = (S.me + 1 + S.r.below(3)) & 3;
+  if (S.o.habit > 0 && S.r.below(5) == 0) {   // now and then another idea of what kind of player one of them is
+    const int q = (S.me + 1 + S.r.below(3)) & 3; static B2_TLS Habit h; const int w = S.r.uni() < S.o.habit ? 1 : 0;
+    if (!w && !S.who[c][q]) return;
+    if (w) randomHabit(S.r, h);
+    const double l = explain(S, q, S.ch[c][q], w ? &h : 0), lu = B2_LOG((S.r.next() + 1.0) / 4294967297.0);
+    if (l - S.lw[c][q] >= lu) { S.who[c][q] = (i8)w; if (w) S.hab[c][q] = h; S.lw[c][q] = l; }
+    return;
+  }
+  #define B2_HAB(q) (S.who[c][q] ? &S.hab[c][q] : 0)
+  u64* H = S.ch[c]; const int pile = H[S.me] ? 1 : 0;
+  int a = (S.me + 1 + S.r.below(3)) & 3, b = (S.me + 1 + S.r.below(3 + pile)) & 3;
   if (a == b || !H[a] || !H[b]) return;
   const int u = S.r.below(10); int k = u < 6 ? 1 : u < 9 ? 2 : 3;
   if (k > pc64(H[a])) k = pc64(H[a]); if (k > pc64(H[b])) k = pc64(H[b]);
@@ -94,11 +103,11 @@ static void chainStep(Search& S, int c) {
     t = H[b] & ~xb; for (int j = S.r.below(pc64(t)); j > 0; j--) t &= t - 1; xb |= t & -t;
   }
   const u64 na = (H[a] & ~xa) | xb, nb = (H[b] & ~xb) | xa;
-  const double la = explain(S, a, na), old = S.lw[c][a] + S.lw[c][b];
+  const double la = explain(S, a, na, B2_HAB(a)), old = S.lw[c][a] + S.lw[c][b];
   // (the chance to take it drawn first, so a hopeless first hand saves working out the second)
   const double lu = B2_LOG((S.r.next() + 1.0) / 4294967297.0);
   if (la - old < lu) return;   // (the second is at most 0)
-  const double lb = explain(S, b, nb);
+  const double lb = b == S.me ? 0 : explain(S, b, nb, B2_HAB(b));
   if (la + lb - old < lu) return;
   H[a] = na; H[b] = nb; S.lw[c][a] = la; S.lw[c][b] = lb;
 }
@@ -106,19 +115,22 @@ static void searchInit(Search& S, u32 seed) { S.r = Rng(seed); S.nc = S.o.chains
 static void searchBurn(Search& S) {
   int any = 0; for (int k = 0; k < S.nh; k++) any++;
   for (int c = 0; c < S.nc; c++) {
-    randomDeal(S, S.ch[c]);
-    if (S.o.beta > 0 && any) { for (int q = 0; q < 4; q++) S.lw[c][q] = q == S.me ? 0 : explain(S, q, S.ch[c][q]); for (int i = 0; i < S.o.burn; i++) chainStep(S, c); }
+    randomDeal(S, S.ch[c]); S.lw[c][S.me] = 0;
+    for (int q = 0; q < 4; q++) { S.who[c][q] = q != S.me && S.r.uni() < S.o.habit ? 1 : 0; if (S.who[c][q]) randomHabit(S.r, S.hab[c][q]); }
+    if (S.o.beta > 0 && any) { for (int q = 0; q < 4; q++) S.lw[c][q] = q == S.me ? 0 : explain(S, q, S.ch[c][q], B2_HAB(q)); for (int i = 0; i < S.o.burn; i++) chainStep(S, c); }
   }
   S.ready = true;
 }
 // the next deal of the others' cards
 static void nextDeal(Search& S, Game& x) {
   x = S.g;
-  if (S.o.beta <= 0 || !S.nh) { u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) x.hand[q] = h[q]; return; }
+  if (S.o.habit <= 0 && (S.o.beta <= 0 || !S.nh)) { S.cc = -1; u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) if (q != S.me) x.hand[q] = h[q]; return; }
   if (!S.ready) searchBurn(S);
-  const int c = S.at; S.at = (S.at + 1) % S.nc;
+  const int c = S.cc = S.at; S.at = (S.at + 1) % S.nc;
+  if (S.o.beta <= 0 || !S.nh) { u64 h[4]; randomDeal(S, h); for (int q = 0; q < 4; q++) if (q != S.me) { S.ch[c][q] = h[q]; S.who[c][q] = S.r.uni() < S.o.habit ? 1 : 0; if (S.who[c][q]) randomHabit(S.r, S.hab[c][q]); } }
+  else
   for (int i = 0; i < S.o.thin; i++) chainStep(S, c);
-  for (int q = 0; q < 4; q++) x.hand[q] = S.ch[c][q];
+  for (int q = 0; q < 4; q++) if (q != S.me) x.hand[q] = S.ch[c][q];
 }
 // a game played on from x: your points at the end (or the network's value of your best play where it stops)
 static double playOutNet(Search& S, Game& x) {
@@ -134,7 +146,9 @@ static double playOutNet(Search& S, Game& x) {
       if (++mine >= S.o.stop) return S.w.out[2 * b];
       applyMove(x, S.w.C[b]); continue;
     }
-    applyMove(x, netMove(S.N, x, x.cur, S.w, S.r, x.cur == S.me ? 0 : S.o.oppTemp));
+    const int q = x.cur;
+    if (q != S.me && S.cc >= 0 && S.who[S.cc][q]) applyMove(x, habitMove(x, q, S.L, S.hab[S.cc][q]));
+    else applyMove(x, netMove(S.N, x, q, S.w, S.r, q == S.me ? 0 : S.o.oppTemp));
   }
   return pointsFor(x, S.me);
 }

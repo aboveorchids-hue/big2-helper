@@ -1,0 +1,77 @@
+// The network and its search (native/, compiled to big2.wasm; the network's numbers in net.bin): how many points each play
+// is worth, worked out by playing it out to the end many times with everyone playing as the network would, on hands for
+// the others that fit what they have played and passed on. Used by the helper threads (worker.js), and on the page itself
+// when there are none.
+(function (root) {
+  "use strict";
+  let E = null, loading = null, A = null;   // the WebAssembly functions; the load under way; where its numbers go in and out
+
+  // half-precision numbers (net.bin) to ordinary ones
+  function halves(u16, out) {
+    const T = new Float32Array(65536);
+    for (let h = 0; h < 65536; h++) {
+      const s = h & 0x8000 ? -1 : 1, e = h >> 10 & 31, m = h & 1023;
+      T[h] = e === 0 ? s * m * Math.pow(2, -24) : s * (1 + m / 1024) * Math.pow(2, e - 15);
+    }
+    for (let i = 0; i < u16.length; i++) out[i] = T[u16[i]];
+  }
+  async function make(wasm, net) {
+    const { instance } = await WebAssembly.instantiate(wasm, { env: { js_exp: Math.exp, js_log: Math.log } });
+    const e = instance.exports, head = new Int32Array(net, 0, 6);
+    if (head[0] !== 0x314e3242 || head[1] !== e.nin()) throw new Error("net.bin 和 big2.wasm 對不起來");
+    const [, , w1, w2, w3] = head, n = e.netFloats(w1, w2, w3), at = e.net(w1, w2, w3);
+    halves(new Uint16Array(net, 24, n), new Float32Array(e.memory.buffer, at, n));
+    E = e; A = { io: e.io(), vals: e.vals(), max: e.maxDeals(), size: [w1, w2, w3] };
+    return A.size;
+  }
+  // loads both files (q: the ?v=... they are asked for with); a second call waits for the first
+  function load(q) {
+    if (!loading) {
+      const get = (f) => fetch(f + (q || "")).then((r) => { if (!r.ok) throw new Error(`${f}：${r.status}`); return r.arrayBuffer(); });
+      loading = Promise.all([get("big2.wasm"), get("net.bin")]).then(([w, n]) => make(w, n));
+      loading.catch(() => { loading = null; });
+    }
+    return loading;
+  }
+
+  const io = () => new Int32Array(E.memory.buffer, A.io, 16384);
+  // cards as the two halves of a 52-bit set: a set of engine.js (13 numbers of 4 bits), or card ids
+  const lo = (s) => { let x = 0; for (let r = 0; r < 8; r++) x |= s[r] << (4 * r); return x; };
+  const hi = (s) => { let x = 0; for (let r = 8; r < 13; r++) x |= s[r] << (4 * (r - 8)); return x; };
+  const setOf = (ids) => { const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; for (const c of ids || []) s[c >> 2] |= 1 << (c & 3); return s; };
+
+  const SEARCH = { temp: 2, slip: 0.15, beta: 1, chains: 8, burn: 60, thin: 8, stop: 0 };
+  // the position the following calls are about: { my: your cards (ids), counts: cards each seat has (0 you, 1 next to play,
+  // 2, 3), swap: a swap game, last: the play to beat { type, key, set } or null when you lead, lastP: whose, passed: seats out
+  // of this round, first: the opening play, played: cards known to be gone (ids), events: [{ s: seat, c: cards (ids; none:
+  // not read), n: how many (0: PASS) }] in order }
+  function position(P, seed, opt) {
+    const o = Object.assign({}, SEARCH, opt || {}), x = io();
+    const my = setOf(P.my), gone = setOf(P.played), t = P.last || { type: 0, key: 0, set: null };
+    const ev = P.events.slice(-119);
+    x[0] = lo(my); x[1] = hi(my); for (let q = 0; q < 4; q++) x[2 + q] = q ? P.counts[q] : P.my.length;
+    x[6] = P.swap ? 1 : 0; x[7] = t.type; x[8] = t.key; x[9] = t.set ? lo(t.set) : 0; x[10] = t.set ? hi(t.set) : 0;
+    x[11] = P.last ? P.lastP : -1; x[12] = (P.last ? P.passed : []).reduce((a, q) => a | 1 << q, 0); x[13] = P.first ? 1 : 0;
+    x[14] = lo(gone); x[15] = hi(gone); x[16] = ev.length;
+    ev.forEach((e, i) => { const s = setOf(e.c), a = 17 + 4 * i; x[a] = e.s; x[a + 1] = lo(s); x[a + 2] = hi(s); x[a + 3] = e.n; });
+    return E.position(seed | 0, o.temp, o.slip, o.beta, o.chains, o.burn, o.thin, o.stop);
+  }
+  // the plays to compare (as engine.js makes them); returns what the network thinks of each at once: { pts, win }
+  function plays(C) {
+    const x = io(); x[0] = C.length;
+    C.forEach((c, i) => { const a = 1 + 4 * i; x[a] = c.type; x[a + 1] = c.key; x[a + 2] = lo(c.set); x[a + 3] = hi(c.set); });
+    E.plays();
+    const y = io(); return C.map((c, i) => ({ pts: y[2 * i] / 1000, win: y[2 * i + 1] / 1e6 }));
+  }
+  // `count` more deals for the plays still in (alive[i]); returns per play its points deal by deal and how often you went
+  // out first
+  function run(count, alive) {
+    let a = 0, b = 0; alive.forEach((on, i) => { if (on) { if (i < 32) a |= 1 << i; else b |= 1 << (i - 32); } });
+    const n = E.run(count, a, b), y = io(), v = new Float32Array(E.memory.buffer, A.vals, A.max * alive.length);
+    return { n, wins: alive.map((on, i) => (on ? y[i] : 0)), vals: alive.map((on, i) => (on ? v.slice(i * A.max, i * A.max + n) : null)) };
+  }
+
+  const api = { load, make, position, plays, run, setOf, get ready() { return !!E; }, get maxDeals() { return A ? A.max : 0; } };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else root.B2NN = api;
+})(typeof self !== "undefined" ? self : this);

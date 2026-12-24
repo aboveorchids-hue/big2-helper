@@ -1,7 +1,7 @@
 // The hand-written players and the advice up to b37 in C++, the same as engine.js and test/match.js (same plays from the
 // same seeds, checked by native/parity.sh): what the network is trained and measured against.
 #pragma once
-#include "big2.h"
+#include "habits.h"
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -140,7 +140,6 @@ static PimcOut choosePIMC(const Game& g, int p, const List& L, const PimcPol& po
   return R;
 }
 // 神幣優先's last step: a play that splits something up gives way to one that does not within `close` points
-static int keepSteps(u64 H) { return splitKey(countsKey(H), true).steps; }
 static bool keepsWhole(u64 H, const Combo& c) { return c.type == T_PASS || 1 + keepSteps(H & ~c.set) <= keepSteps(H); }
 static Combo preferKeep(u64 H, const std::vector<Stat>& st, const Combo& card, double close) {
   if (keepsWhole(H, card)) return card;
@@ -152,39 +151,17 @@ static Combo preferKeep(u64 H, const std::vector<Stat>& st, const Combo& card, d
   return b ? b->card : card;
 }
 
-// ---- 只顯示最大牌's rule: lead the smallest of the split's plays with the most cards; else the smallest play that beats
-// the table without the rest of the hand taking more plays ----
-static Combo ruleChoice(const Game& g, int p, const List& L) {
-  const u64 H = g.hand[p]; Combo best = PASS(); bool have = false;
-  auto smaller = [&](const Combo& c) { if (!have || beats(best, c)) { best = c; have = true; } };
-  if (g.last.type == T_PASS) {
-    Combo P[14]; int nP = splitPieces(H, splitHand(H), P), most = 0;
-    std::vector<Combo> ok;
-    for (int i = 0; i < nP; i++) for (int j = 0; j < L.n; j++) if (same(L.a[j], P[i])) { ok.push_back(P[i]); most = std::max(most, sizeOf(P[i])); break; }
-    for (auto& c : ok) if (sizeOf(c) == most) smaller(c);
-    if (!have) for (int j = 0; j < L.n; j++) smaller(L.a[j]);
-  } else {
-    const int s0 = keepSteps(H);
-    for (int j = 0; j < L.n; j++) if (1 + keepSteps(H & ~L.a[j].set) <= s0) smaller(L.a[j]);
-  }
-  return best;
-}
-
 // ---- the opponents of test/match.js, and more kinds ----
 // smart, s, mix, noisy, greedy, pimc: as there. rule: ruleChoice. auto: the game playing for an absent player (代打: the
 // smallest single it can, PASS on anything else). style: a player of random habits (see below), new for each deal.
 enum { O_SMART, O_S, O_MIX, O_NOISY, O_GREEDY, O_PIMC, O_RULE, O_AUTO, O_STYLE, O_NN, O_N };
 static const char* ONAME[O_N] = {"smart", "s", "mix", "noisy", "greedy", "pimc", "rule", "auto", "style", "nn"};
-// style: one of the kinds above with its numbers shaken: how long it holds 2s and As, when it takes someone for close to
-// going out, how it weighs its plays, how often it plays one of its next best choices instead, or passes for no reason
-struct Style { int kind = O_SMART; SmartParams sp = SMART0; double w[NF]; double slip = 0, lazy = 0; };
+// style: a player of random habits (habits.h) who also slips now and then (plays one of its next best choices instead) or
+// passes for no reason
+struct Style { Habit h; double w[NF]; double slip = 0, lazy = 0; };
 static inline double gauss(Rng& r) { double u = (r.next() + 1.0) / 4294967297.0, v = r.uni(); return std::sqrt(-2 * std::log(u)) * std::cos(6.283185307179586 * v); }
 static Style randomStyle(Rng& r) {
-  Style s; const double u = r.uni();
-  s.kind = u < 0.35 ? O_SMART : u < 0.75 ? O_S : u < 0.9 ? O_RULE : O_GREEDY;
-  s.sp.hold2 = (i8)(1 + r.below(6)); s.sp.holdTop = (i8)(1 + r.below(7)); s.sp.dangerN = (i8)(1 + r.below(4));
-  const double sd = 0.1 + 0.5 * r.uni();
-  for (int k = 0; k < NF; k++) s.w[k] = W0[k] * std::exp(sd * gauss(r)) + 0.5 * sd * gauss(r);
+  Style s; randomHabit(r, s.h); for (int k = 0; k < NF; k++) s.w[k] = s.h.kind == H_S ? s.h.w[k] : W0[k];
   s.slip = r.uni() < 0.5 ? 0 : 0.3 * r.uni(); s.lazy = r.uni() < 0.6 ? 0 : 0.2 * r.uni();
   return s;
 }
@@ -194,16 +171,6 @@ static Opp makeOpp(int kind, int seat, u64 dealSeed) {
   if (kind == O_MIX) o.kind = o.r.below(2) ? O_S : O_SMART;
   if (kind == O_STYLE) o.st = randomStyle(o.r);
   return o;
-}
-static Combo greedyMove(const Game& g, int p, const List& L) {
-  if (g.last.type == T_PASS) {
-    const u64 lo = g.hand[p] & -g.hand[p]; int s = -1;
-    for (int i = 0; i < L.n; i++) if (L.a[i].set & lo) { if (L.a[i].type == T_SINGLE) return L.a[i]; if (s < 0) s = i; }
-    return L.a[s >= 0 ? s : 0];
-  }
-  int b = -1;
-  for (int i = 0; i < L.n; i++) if (!isBomb(L.a[i].type) && (b < 0 || L.a[i].key < L.a[b].key)) b = i;
-  return b < 0 ? PASS() : L.a[b];
 }
 static Combo topS(const Game& g, int p, const List& L, const double* w, int rank) {   // the weighted player's rank-th best (0: best)
   Combo C[MAXC]; const u64 H = g.hand[p]; int n = candidates(H, L, C, MAXC - 1);
@@ -235,10 +202,7 @@ static Combo oppMove(const Game& g, int p, Opp& o, List& L) {
     if (lead && L.n == 1) return L.a[0];
     if (!lead && s.lazy > 0 && o.r.uni() < s.lazy) return PASS();
     if (s.slip > 0 && o.r.uni() < s.slip) return topS(g, p, L, s.w, 1 + (int)o.r.below(2));
-    if (s.kind == O_SMART) return chooseSmart(g, p, L, s.sp);
-    if (s.kind == O_S) return chooseS(g, p, L, s.w);
-    if (s.kind == O_RULE) return ruleChoice(g, p, L);
-    return greedyMove(g, p, L);
+    return habitChoice(g, p, L, s.h);
   }
   if (lead && L.n == 1) return L.a[0];
   if (o.kind == O_SMART) return chooseSmart(g, p, L);
