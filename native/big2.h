@@ -427,8 +427,8 @@ static inline int nonCtrlOf(u64 H, const Split& sp, u64 U) {
   }
   return n;
 }
-static inline double scoreS(const Game& g, int p, const Combo& m, int steps0, u64 U, const double* w) {
-  double f[NF]; for (int i = 0; i < NF; i++) f[i] = 0;
+static inline void featS(const Game& g, int p, const Combo& m, int steps0, u64 U, double* f) {
+  for (int i = 0; i < NF; i++) f[i] = 0;
   const u64 H = g.hand[p];
   const bool pass = m.type == T_PASS, lead = g.last.type == T_PASS;
   const u64 H2 = H & ~m.set;
@@ -452,6 +452,9 @@ static inline double scoreS(const Game& g, int p, const Combo& m, int steps0, u6
       if (m.type == T_PAIR) f[17] = 1;
     }
   }
+}
+static inline double scoreS(const Game& g, int p, const Combo& m, int steps0, u64 U, const double* w) {
+  double f[NF]; featS(g, p, m, steps0, U, f);
   double v = 0; for (int k = 0; k < NF; k++) v += w[k] * f[k];
   return v;
 }

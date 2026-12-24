@@ -48,7 +48,7 @@ struct Ctx { List L; std::unique_ptr<Search> S{new Search}; std::vector<PassRec>
 static Combo searchPick(const Hero& h, const Game& g, Ctx& c, u32 seed, Info& info) {
   Search& S = *c.S; netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3);
   S.g = g; S.me = 0; S.nh = 0;
-  S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.stop = (int)h.num("stop", 0); S.o.habit = h.num("habit", 0); S.o.hslip = h.num("hslip", 0.2); S.o.hplay = h.num("hplay", 0); S.o.away = h.num("away", 0.05); S.o.ev = h.num("win", 0) > 0 ? 0 : 1; S.o.bonus = h.num("bonus", 0); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
+  S.o.temp = h.num("temp", 2); S.o.slip = h.num("slip", 0.15); S.o.beta = h.num("beta", 1); S.o.oppTemp = h.num("ot", 0); S.o.stop = (int)h.num("stop", 0); S.o.habit = h.num("habit", 0); S.o.hslip = h.num("hslip", 0.2); S.o.hplay = h.num("hplay", 0); S.o.fit = h.num("fit", 0); S.o.away = h.num("away", 0.05); S.o.ev = h.num("win", 0) > 0 ? 0 : 1; S.o.bonus = h.num("bonus", 0); S.o.chains = (int)h.num("chains", 8); S.o.burn = (int)h.num("burn", 60); S.o.thin = (int)h.num("thin", 8);
   int count[4]; for (int q = 0; q < 4; q++) count[q] = cnt(g, q);
   searchPrep(S, g.hand[0], count, c.ev.data(), (int)c.ev.size(), g.swap, g.last, g.lastP, g.passed, g.first, g.played);
   if (getenv("CHECK")) {   // what the search makes of the plays seen, against the game as it was
@@ -146,7 +146,7 @@ static Res playGame(u32 seed, int rot, const Hero& h, int kind, const Hero* oppN
   if (c.mem) {   // (the hand is over: what it says about the three)
     Search& S = *c.S; int count[4]; for (int q = 0; q < 4; q++) count[q] = std::max(1, cnt(g, q)); const u64 mine = g.hand[0] ? g.hand[0] : 0;
     netBind(S.N, h.net.m.get(), h.net.nin, h.net.w1, h.net.w2, h.net.w3); S.me = 0; searchPrep(S, mine, count, c.ev.data(), (int)c.ev.size(), g.swap, PASS(), -1, 0, false, g.played);
-    searchInit(S, seed + rot); S.mem = c.mem; S.o.recall = h.num("recall", 0.7); S.o.burn = 80; searchLearn(S, *c.mem, 48);
+    searchInit(S, seed + rot); S.mem = c.mem; S.o.recall = h.num("recall", 0.7); S.o.fit = h.num("fit", 0); S.o.burn = (int)h.num("lburn", 80); S.o.gap = (int)h.num("lgap", 25); searchLearn(S, *c.mem, 48);
   }
   return {pointsFor(g, 0), g.winner == 0};
 }
@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > limit) break;
         Style three[4]; Rng sr(seed0 * 77 + b * 7919u); for (int q = 1; q < 4; q++) three[q] = randomStyle(sr);
         for (size_t i = 0; i < H.size(); i++) if (!done[i]) {
-          for (int q = 0; q < 4; q++) mem->n[q] = 0; c->mem = H[i].num("memory", 0) > 0 ? mem.get() : nullptr;
+          for (int q = 0; q < 4; q++) { mem->n[q] = 0; mem->fit[q].on = false; } c->mem = H[i].num("memory", 0) > 0 ? mem.get() : nullptr;
           for (int d = b * ses; d < (b + 1) * ses; d++) for (int rot = 0; rot < 4; rot++) { const auto a = std::chrono::steady_clock::now(); R[i][d * 4 + rot] = playGame((u32)(seed0 + (u64)d * 2654435761ull), rot, H[i], O_STYLE, nullptr, *c, in[i], swap, three); in[i].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); }
         }
         for (int d = b * ses; d < (b + 1) * ses; d++) full[d] = 1;
